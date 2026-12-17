@@ -27,6 +27,15 @@ Releases reach production by hand (branch `staging` -> `main`, then a manual Ren
 > passing**, `npm run build` and `npm run check:cjs` exit 0 (re-run, do not quote). **Dev's route count was
 > 296 paths / 351 operations before this push; the count after it is [NEEDS DATA: re-measure
 > GET /api-json on dev once the deploy is live].** Do not quote a new figure until then.
+>
+> **Later still, 2026-12-17 (dev, measured):** `staging` was reported at `19e7d9e` and Render dev redeployed it.
+> `GET /api-json` on dev then read **297 paths / 352 operations** (was 296 / 351 before the push), including
+> `GET /api/v1/platform/country-packs/preview` (not read in code by me; [UNVERIFIED: its behaviour and roles]).
+> `GET /api/v1/health` 200 with `"database":"up"`, `GET /api/v1/health/ready` 200. **A migration was added:**
+> `1757600000000-AddTenantConfigPinUnique` (ADR 0037 M-0037a), so "Migrations: none added" and "ends at
+> `1757500000000`" in the paragraph below are no longer true. It was run on **dev only**
+> (`docs/runbooks/environments.md` section 5); production stays at 52 and must run it before the code that
+> relies on it ships there.
 
 Sat uncommitted on branch `phase2/hardening-1` when first written: **126 changed paths** by `git status --short | wc -l`
 on 2026-12-17 (it was 84 at the first count that day; untracked folders count once). This tree passed the code gate (Owen) on 2026-12-17 per the
@@ -103,12 +112,11 @@ partner's allowed countries, and `pinnedVersion` as a label (D4). As read on 202
 Until it ships, **pinning is a manual platform-admin act**
 (`docs/runbooks/pin-a-firm-to-a-country-pack.md`) and a new firm is created unpinned.
 
-**Pack versions on disk, re-read 2026-12-17 (read with a node one-liner over `packages/config-packs`, at `ba5225d`):**
-`immigration` **2.13.0**, `au-immigration` **2.11.0**, `ca-`, `uk-` and `nz-immigration` **2.7.0**. The
-"Pack versions on disk" bullet under "Added" below gives 2.11.0 / 2.9.0 / 2.5.0; **that bullet is out of date
-against the files** (the pack file at `b7af28a` already reads AU 2.11.0). I have not edited it: check which
-is right before quoting either. `[UNVERIFIED: which versions dev and production hold; not read from either
-database.]`
+**Pack versions, measured 2026-12-17:** on disk at `ba5225d` (node one-liner over `packages/config-packs`) and stored on
+dev (read-only `SELECT code, version FROM config_packs`): `immigration` **2.13.0**, `au-immigration` **2.11.0**, `ca-`,
+`uk-` and `nz-immigration` **2.7.0**, `grc` and its four overlays **2.1.0**. The "Pack versions on disk" bullet under
+"Added" below gave 2.11.0 / 2.9.0 / 2.5.0, which was wrong against the files (the pack file at `b7af28a` already read AU
+2.11.0); it is now marked superseded in place. `[UNVERIFIED: what production holds; it was not read.]`
 
 **Known open, found in this round:**
 - **Fee data is missing for two of the three AU gated steps.** The AU overlay gates `signup_payment`, `apf`
@@ -197,7 +205,7 @@ database.]`
   also re-reads the locked row at save and keeps those keys from it, so a stale read cannot write them back
   (`src/crm/pack-field-locks.ts`). The immigration pack 2.11.0 reserves `vacStatus`, `vacVerification`,
   `vacEvidenceSubmission`, `vacCardAuthority` and `vacAlertDismissals` on `case`.
-- Pack versions on disk, read from `packages/config-packs` on 2026-12-17: `immigration` **2.11.0** (was
+- **[Superseded 2026-12-17: the files and dev read immigration 2.13.0, au 2.11.0, ca/uk/nz 2.7.0; see "Gate, pin and cancel round". The figures in this bullet are kept as first written.]** Pack versions on disk, read from `packages/config-packs` on 2026-12-17: `immigration` **2.11.0** (was
   2.10.0), `au-immigration` **2.9.0** (was 2.8.3), `ca-`, `nz-` and `uk-immigration` **2.5.0** (were 2.4.2),
   `grc` and its four overlays still **2.1.0**. Matching pack-schema change in
   `packages/config-packs/_schema/pack.schema.ts` and `config-pack.schema.json`. The AU overlay now sets

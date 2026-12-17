@@ -29,9 +29,9 @@ encryption-key ruling, verification greps), [`provision-a-database.md`](provisio
 | **Auto-deploy** | **on** (`autoDeploy: yes`, trigger `commit`) | **off** (`autoDeploy: no`, trigger `off`) |
 | Last deploy seen | all four `live`; API `1630214`, frontends `a0eba45` | all four `live`; same commits; **each service has exactly one deploy** (see section 8) |
 | Database | Neon project `meru-dev` (`divine-mud-63739668`, `aws-us-east-2`, Postgres 18), branch `main`, endpoint `ep-calm-dew-bd0oeiv2` | Neon endpoint `ep-small-darkness-aeyx0p5j`, `us-east-2`, database `neondb`, Postgres **18.7** (measured). **Its Neon project is not in the Neon org the CLI is signed into** (section 8) |
-| Migrations applied | 52 (last `1757500000000`) | 52 (last `1757500000000`) |
+| Migrations applied | **53** (last `1757600000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
 | Data | synthetic: tenants `demo`, `xt-alpha-19305`, `xt-bravo-2311`; 6 users; `watchlist_entries` **0** | real accounts: 4 tenants, 7 users; `watchlist_entries` 31,773 (stale, section 5) |
-| Config packs stored | 10, immigration `2.10.0` (= the commit) | 10, immigration `2.10.0` (= the commit) |
+| Config packs stored | 10; **measured 2026-12-17:** immigration `2.13.0`, au `2.11.0`, ca/uk/nz `2.7.0`, grc and four GRC overlays `2.1.0` (= the files at `ba5225d`) | 10, immigration `2.10.0` as of 2026-11-17 `[UNVERIFIED: not re-read; the loader is skipped, so production holds the old rows until a reload]` |
 | Health today | 200, `database: up`, capabilities 1 live / 0 degraded / 13 unconfigured | 200, `database: up`, capabilities 3 live / 0 degraded / 11 unconfigured |
 
 Build and start (both environments): `corepack enable && pnpm install --frozen-lockfile --prod=false && pnpm run build`,
@@ -213,6 +213,18 @@ needs the **owner** URL (`DATABASE_URL`), never `DATABASE_APP_URL`, never a `-po
 > marked done without ever running. **That is why neither dev nor production has the audit-log append-only trigger** while their
 > `migrations` table says it was applied (`~/qognition-ops/clients/meru/deliverables/adr-0028-dev-checks.md` F1). If a database is empty, stop and ask; the supported path is a restore from a dump (section 8).
 
+**Dated fact, 2026-12-17: `1757600000000-AddTenantConfigPinUnique` was run on dev only** (a unique index on
+`tenant_config_pins ("tenantId", "configPackId")`; `up()` refuses to run over duplicates, `down()` is
+`DROP INDEX IF EXISTS "UQ_tenant_config_pins_tenant_pack"`). Before: 52 applied, this the only pending one. After:
+`migrations` holds 53 rows, latest `1757600000000`, and `pg_indexes` lists `UQ_tenant_config_pins_tenant_pack` as a unique
+btree on `("tenantId","configPackId")`; `tenant_config_pins` held 1 row. **Not run on production**, which stays at 52. It
+must run there **before** the code that relies on it is deployed, with the production steps below.
+**Two traps hit doing it:** the dev **owner** URL is in `.env.staging` (`DATABASE_URL`), **not** in `.env.render-dev`,
+which holds no `DATABASE_URL`; and `npm run migration:run` and the TypeORM CLI call `dotenv.config()`, which loads
+`meru-core/.env` (production) from the working directory. Running the CLI from an empty directory (`node
+node_modules/typeorm/cli.js migration:run -d <abs path>/dist/src/config/data-source.js`) with `DATABASE_URL` exported
+loads no `.env` at all. The host label was printed and matched `ep-calm-dew-bd0oeiv2` before anything ran.
+
 **Dev (writes to dev only).**
 ```bash
 cd ~/dev/meru/meru-core
@@ -244,11 +256,14 @@ down until the Render variable is changed to match. `npm run rls:verify` needs `
 ## 6. Config packs: reload
 
 A pack version bump on disk reaches nothing by itself: the boot-time loader is skipped (`SKIP_CONFIG_PACK_LOADER=true` in the
-blueprint) and the loader only upgrades on a strictly greater version. Today both databases hold the packs from commit
-`1630214` (immigration `2.10.0`, au `2.8.3`, ca/uk/nz `2.4.2`, grc and four GRC overlays `2.1.0`). A pending change on the
-working tree bumps immigration to `2.11.0`, au to `2.9.0` and ca/uk/nz to `2.5.0` (read from `packages/config-packs`
-2026-12-17); it is not committed and will need a reload after it ships. That reload arms the payment gate (ADR 0030) for
-firms pinned to `au-immigration` and turns the card-data guard to `block`; do it on dev first.
+blueprint) and the loader only upgrades on a strictly greater version. **Measured 2026-12-17, read-only `SELECT code, version
+FROM config_packs` on dev:** immigration `2.13.0`, au `2.11.0`, ca/uk/nz `2.7.0`, grc and its four overlays `2.1.0`, all
+active; these equal the files in `packages/config-packs` at `ba5225d`. **Production was not read today:** it last held
+immigration `2.10.0`, au `2.8.3`, ca/uk/nz `2.4.2` (2026-11-17), so a reload there would move it several versions at once
+(`[UNVERIFIED: what it holds now]`). *(This paragraph used to say a pending change would bump to 2.11.0 / 2.9.0 / 2.5.0
+and was uncommitted; the pack files at `b7af28a` already read higher, and the work is now committed.)* A reload arms the
+payment gate (ADR 0030) for firms **pinned** to `au-immigration` and turns the card-data guard to `block`; an unpinned
+firm gets neither, which is why `pin-a-firm-to-a-country-pack.md` matters. Do it on dev first.
 
 ```bash
 # the environment's own CRON_SECRET, read from its private env file, never echoed

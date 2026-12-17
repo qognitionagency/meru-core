@@ -13,15 +13,23 @@ export class TenantSettingsService {
     private settingsRepo: Repository<TenantSetting>,
   ) {}
 
-  async getSettings(tenantId: string): Promise<VerticalConfig> {
+  /**
+   * The tenant's own stored config, or `null` when it has none.
+   *
+   * Tenant scope: looked up by the caller's own `tenantId` (never a request
+   * body value), under RLS on `tenant_settings`.
+   *
+   * There used to be a hardcoded "Fintech" fallback here with a required
+   * `taxId`. No vertical Meru serves is "fintech", and `CrmService.createEntity`
+   * enforces `fields[].required` on every subject record, so every tenant
+   * without a row (any tenant seeded outside provisioning) refused a client:
+   * "Missing required vertical attribute: Tax ID (taxId)". A tenant with no
+   * row has configured no extra required fields; that is `null`, not another
+   * vertical's list.
+   */
+  async getSettings(tenantId: string): Promise<VerticalConfig | null> {
     const setting = await this.settingsRepo.findOne({ where: { tenantId } });
-
-    // If no custom settings exist, return default for Fintech (Fail-safe)
-    if (!setting) {
-      return this.getDefaultConfig();
-    }
-
-    return setting.config;
+    return setting ? setting.config : null;
   }
 
   async updateSettings(tenantId: string, config: VerticalConfig) {
@@ -32,22 +40,5 @@ export class TenantSettingsService {
       setting.config = config;
     }
     return this.settingsRepo.save(setting);
-  }
-
-  // Default "Fintech" Config if tenant hasn't customized yet
-  private getDefaultConfig(): VerticalConfig {
-    return {
-      vertical: 'fintech',
-      entityName: 'Customer',
-      fields: [
-        { key: 'taxId', type: 'text', label: 'Tax ID', required: true },
-        {
-          key: 'riskScore',
-          type: 'number',
-          label: 'Risk Score',
-          required: false,
-        },
-      ],
-    };
   }
 }

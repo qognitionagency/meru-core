@@ -289,7 +289,7 @@ export class ConfigPackController {
     @Body() dto: PinConfigPackDto,
   ) {
     // `pinnedBy` from the token, never the body (ADR 0037).
-    return this.forTenant(req, tenantId, 'Pin config pack', () =>
+    return this.forTenant(req, tenantId, `Pin config pack ${dto.configPackId}`, () =>
       this.configPackService.pinToTenant(tenantId, dto, req.user.id),
     );
   }
@@ -306,8 +306,8 @@ export class ConfigPackController {
     @Param('tenantId') tenantId: string,
     @Param('configPackId') configPackId: string,
   ) {
-    await this.forTenant(req, tenantId, 'Unpin config pack', () =>
-      this.configPackService.unpinFromTenant(tenantId, configPackId),
+    await this.forTenant(req, tenantId, `Unpin config pack ${configPackId}`, () =>
+      this.configPackService.unpinFromTenant(tenantId, configPackId, req.user.id),
     );
   }
 

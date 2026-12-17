@@ -5,6 +5,7 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -17,6 +18,7 @@ import {
   withDerivedCountry,
 } from './country-pack';
 import { AuditService } from '../../audit/audit.service';
+import { AuditAction, AuditSeverity } from '../../audit/entities/audit-log.entity';
 import { MeruErrorCode } from '../../common/types';
 
 // Re-exported from dto/, which holds the decorated classes. These were
@@ -216,6 +218,17 @@ export class ConfigPackService {
         .setLock('pessimistic_write')
         .where('t.id = :tenantId', { tenantId })
         .getOne();
+      // A pack serves one vertical; pinning it to a firm of another would serve
+      // that firm a vocabulary it is not (Anton, 2026-12-17). Before any write.
+      if (tenant && tenant.vertical && pack.vertical !== tenant.vertical) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_CONSTRAINT,
+          message:
+            `Pack ${pack.code} is for the ${pack.vertical} vertical; this firm is ` +
+            `${tenant.vertical}. Pin a pack of the firm's own vertical.`,
+          details: { tenantId, configPackId: pack.id, packVertical: pack.vertical, tenantVertical: tenant.vertical },
+        });
+      }
       const pins = manager.getRepository(TenantConfigPin);
       const current = await pins.find({
         where: { tenantId },
@@ -272,6 +285,15 @@ export class ConfigPackService {
         }
       }
 
+      // Inside the transaction: if the row cannot be written the pin rolls
+      // back. Own tenant and God View alike; the God View CRITICAL row says
+      // who crossed the boundary, this one says what was pinned.
+      await this.auditPin(tenantId, actorId, 'config_pack.pinned', pack, {
+        pinnedVersion: dto.pinnedVersion,
+        country: typeof country === 'string' && country ? country : null,
+        replaced: !!existing,
+      });
+
       this.logger.log(
         `Config pack ${pack.code} pinned to tenant ${tenantId} (label v${dto.pinnedVersion})`,
       );
@@ -282,7 +304,15 @@ export class ConfigPackService {
     return saved;
   }
 
-  async unpinFromTenant(tenantId: string, configPackId: string): Promise<void> {
+  /**
+   * Tenant scope: `{ tenantId, configPackId }` on the pin; the pack row is
+   * platform data (no tenant). Own binding, or `runAsGod` from the controller.
+   */
+  async unpinFromTenant(
+    tenantId: string,
+    configPackId: string,
+    actorId?: string,
+  ): Promise<void> {
     const pin = await this.pinRepo.findOne({
       where: { tenantId, configPackId },
     });
@@ -290,12 +320,60 @@ export class ConfigPackService {
     if (!pin) {
       throw new NotFoundException('Config pack is not pinned to this tenant');
     }
+    const pack = isUUID(configPackId)
+      ? await this.configPackRepo.findOne({ where: { id: configPackId } })
+      : null;
 
+    // Before the removal: an unpin that cannot be recorded does not happen.
+    await this.auditPin(tenantId, actorId, 'config_pack.unpinned', pack, {
+      configPackId,
+      pinnedVersion: pin.pinnedVersion ?? null,
+    });
     await this.pinRepo.remove(pin);
     // The guard's cached "pinned" for this firm ends now in this process; in
     // another process within FIRM_STATE_TTL_MS (ADR 0037 D3).
     forgetFirmCountryPack(tenantId);
     this.logger.log(`Config pack unpinned from tenant ${tenantId}`);
+  }
+
+  /** One audit row per pin change, naming the pack; 503 if it cannot be written. */
+  private async auditPin(
+    tenantId: string,
+    actorId: string | undefined,
+    event: 'config_pack.pinned' | 'config_pack.unpinned',
+    pack: ConfigPack | null,
+    extra: Record<string, unknown>,
+  ): Promise<void> {
+    const code = pack?.code ?? null;
+    try {
+      await this.auditService.logEvent({
+        tenantId,
+        userId: actorId ?? 'system',
+        action: event === 'config_pack.pinned' ? AuditAction.UPDATE : AuditAction.DELETE,
+        severity: AuditSeverity.WARNING,
+        entityType: 'tenant_config_pin',
+        entityId: tenantId,
+        description:
+          event === 'config_pack.pinned'
+            ? `Config pack ${code} pinned to this firm`
+            : `Config pack ${code ?? extra.configPackId} unpinned from this firm`,
+        context: {
+          event,
+          configPackId: pack?.id ?? extra.configPackId ?? null,
+          configPackCode: code,
+          vertical: pack?.vertical ?? null,
+          ...extra,
+        },
+      });
+    } catch (err) {
+      this.logger.error(
+        `Pin audit for tenant ${tenantId} could not be written; refused: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException(
+        'Audit log unavailable — the country pack was not changed. Try again shortly.',
+      );
+    }
   }
 
   async getTenantPins(tenantId: string): Promise<TenantConfigPin[]> {

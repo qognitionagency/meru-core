@@ -415,12 +415,12 @@ describe('ADR 0037: country entries cannot be changed through entitlements', () 
  */
 describe('ADR 0037: POST /config-packs/pin/:tenantId', () => {
   const T = '22222222-2222-4222-8222-222222222222';
-  async function pinWorld(opts: { modules?: string[] | null } = {}) {
+  async function pinWorld(opts: { modules?: string[] | null; vertical?: string; auditFails?: boolean } = {}) {
     const packs = await shippedPacks();
     const byId = (id: string) => packs.find((p) => p.id === id);
     const pins: any[] = [];
     const tenant: any = {
-      id: T, vertical: 'immigration',
+      id: T, vertical: opts.vertical ?? 'immigration',
       settings: opts.modules === null ? {} : { modules: opts.modules ?? ['crm', 'country:NZ'] },
     };
     const pinRepo: any = {
@@ -434,6 +434,7 @@ describe('ADR 0037: POST /config-packs/pin/:tenantId', () => {
         if (at >= 0) pins[at] = row; else pins.push(row);
         return row;
       },
+      remove: async (x: any) => { pins.splice(pins.findIndex((p) => p.id === x.id), 1); },
     };
     const lockQb: any = { setLock: () => lockQb, where: () => lockQb, getOne: async () => tenant };
     const txManager = {
@@ -444,10 +445,61 @@ describe('ADR 0037: POST /config-packs/pin/:tenantId', () => {
     };
     pinRepo.manager = { transaction: async (cb: any) => cb(txManager) };
     const packRepo = { findOne: async ({ where }: any) => byId(where.id) ?? null };
-    const svc = new ConfigPackService(packRepo as any, pinRepo, { logEvent: jest.fn() } as any);
+    const audit = { logEvent: jest.fn(async (x: any) => { if (opts.auditFails) throw new Error('audit down'); return x; }) };
+    const svc = new ConfigPackService(packRepo as any, pinRepo, audit as any);
     const pack = (code: string) => packs.find((p) => p.code === code);
-    return { svc, pins, tenant, pack };
+    return { svc, pins, tenant, pack, audit };
   }
+
+  // Anton, staging review 2026-12-17 (MEDIUM 6).
+  describe('audit names the pack, on every pin and unpin, own tenant included', () => {
+    it('a pin writes one row naming the pack code, id, version and country, filed under the firm', async () => {
+      const w = await pinWorld();
+      const au = w.pack('au-immigration');
+      await w.svc.pinToTenant(T, { configPackId: au.id, pinnedVersion: au.version } as any, OPERATOR);
+      expect(w.audit.logEvent).toHaveBeenCalledTimes(1);
+      const row = w.audit.logEvent.mock.calls[0][0];
+      expect(row).toMatchObject({
+        tenantId: T, userId: OPERATOR, entityType: 'tenant_config_pin', entityId: T,
+        context: expect.objectContaining({ event: 'config_pack.pinned', configPackId: au.id, configPackCode: 'au-immigration', pinnedVersion: au.version, country: 'AU' }),
+      });
+      expect(row.description).toContain('au-immigration');
+    });
+
+    it('an unpin writes one row naming the pack it removed', async () => {
+      const w = await pinWorld();
+      const au = w.pack('au-immigration');
+      await w.svc.pinToTenant(T, { configPackId: au.id, pinnedVersion: au.version } as any, OPERATOR);
+      w.audit.logEvent.mockClear();
+      await w.svc.unpinFromTenant(T, au.id, OPERATOR);
+      expect(w.pins).toHaveLength(0);
+      expect(w.audit.logEvent).toHaveBeenCalledTimes(1);
+      expect(w.audit.logEvent.mock.calls[0][0]).toMatchObject({
+        tenantId: T, userId: OPERATOR,
+        context: expect.objectContaining({ event: 'config_pack.unpinned', configPackId: au.id, configPackCode: 'au-immigration' }),
+      });
+    });
+
+    it('a pin whose audit row cannot be written is refused (503), not made silently', async () => {
+      const w = await pinWorld({ auditFails: true });
+      const au = w.pack('au-immigration');
+      const e = await err(w.svc.pinToTenant(T, { configPackId: au.id, pinnedVersion: au.version } as any, OPERATOR));
+      expect((e as HttpException).getStatus()).toBe(503);
+    });
+  });
+
+  it("a pack of another vertical is refused (400 MER-VAL-0005), nothing pinned, nothing derived", async () => {
+    const w = await pinWorld({ vertical: 'grc' });
+    const au = w.pack('au-immigration');
+    const e = await err(w.svc.pinToTenant(T, { configPackId: au.id, pinnedVersion: au.version } as any, OPERATOR));
+    expect((e as HttpException).getStatus()).toBe(400);
+    expect(body(e)).toMatchObject({ code: MeruErrorCode.VALIDATION_CONSTRAINT });
+    expect(w.pins).toHaveLength(0);
+    expect(w.tenant.settings.modules).toEqual(['crm', 'country:NZ']);
+    // GRC unaffected: a GRC pack on a GRC firm still pins.
+    const ae = w.pack('ae-grc');
+    await expect(w.svc.pinToTenant(T, { configPackId: ae.id, pinnedVersion: ae.version } as any, OPERATOR)).resolves.toBeDefined();
+  });
 
   it('records the acting user as pinnedBy and ignores a body pinnedBy', async () => {
     const w = await pinWorld();
@@ -706,7 +758,7 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
           .map((w: any) => w.entityType))),
       }));
 
-  async function guardWorld(opts: { vertical?: string; pinned?: string; decision?: string; throws?: boolean; recordType?: string } = {}) {
+  async function guardWorld(opts: { vertical?: string; pinned?: string; decision?: string; throws?: boolean; recordType?: string; importMappings?: any[] } = {}) {
     const packs = await shippedPacks();
     const state = { pinned: opts.pinned ? packs.find((p) => p.code === opts.pinned).id : null as string | null };
     const sql: string[] = [];
@@ -724,6 +776,12 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
             return summaryRows(packs, params[0]);
           case 'record':
             return opts.recordType && params[1] === TID ? [{ type: opts.recordType }] : [];
+          case 'import':
+            return Array.from(new Set(packs
+              .filter((p) => p.vertical === params[0] && p.isActive)
+              .flatMap((p) => (opts.importMappings ?? p.schema?.importMappings ?? [])
+                .filter((m: any) => m.key === params[1])
+                .map((m: any) => m.targetEntityType)))).map((type) => ({ type }));
         }
         throw new Error(`unexpected SQL: ${q}`);
       }),
@@ -740,8 +798,8 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
   const ctx = (h: () => void, req: any) =>
     ({ getHandler: () => h, getClass: () => class {}, switchToHttp: () => ({ getRequest: () => req }) }) as any;
   const user = { id: 'u1', tenantId: TID, roles: ['staff'] };
-  const write = (w: any, source?: string, b: any = {}, params: any = {}) =>
-    w.guard.canActivate(ctx(handler(source), { user, body: b, params }));
+  const write = (w: any, source?: string, b: any = {}, params: any = {}, query: any = {}) =>
+    w.guard.canActivate(ctx(handler(source), { user, body: b, params, query }));
 
   describe('COUNTRY_PACK_ENFORCEMENT unset (default off): zero behaviour change', () => {
     it.each([
@@ -807,6 +865,32 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
     ])('firm %s: allowed', async (_l, o) => {
       const w = await guardWorld(o as any);
       await expect(write(w, undefined, { type: 'case' })).resolves.toBe(true);
+    });
+
+    // Anton, staging review 2026-12-17 (MEDIUM 5).
+    it('the PUT alias, convert and import commit carry the guard with the right record-type source', () => {
+      const { GUARDS_METADATA } = jest.requireActual('@nestjs/common/constants');
+      const { CrmController } = jest.requireActual('../crm/crm.controller');
+      const { IntegrationsController } = jest.requireActual('../integrations/integrations.controller');
+      const routes: Array<[Function, string]> = [
+        [CrmController.prototype.replaceEntity, 'entityParam'],
+        [CrmController.prototype.convertEntity, 'entityParam'],
+        [IntegrationsController.prototype.runImport, 'importCommit'],
+      ];
+      for (const [h, source] of routes) {
+        expect(Reflect.getMetadata(GUARDS_METADATA, h)).toContain(CountryPackGuard);
+        expect(Reflect.getMetadata(COUNTRY_PACK_RECORD_TYPE, h)).toBe(source);
+      }
+    });
+
+    it('import: a dry run is a read (never refused, nothing read); a commit is refused only for a mapping onto a bound type', async () => {
+      const w = await guardWorld();
+      await expect(write(w, 'importCommit', {}, { mappingKey: 'clients_csv' }, {})).resolves.toBe(true);
+      expect(w.sql).toEqual([]);
+      await expect(write(w, 'importCommit', {}, { mappingKey: 'clients_csv' }, { commit: 'true' })).resolves.toBe(true);
+      const wCase = await guardWorld({ importMappings: [{ key: 'cases_csv', targetEntityType: 'case' }] });
+      const e = await err(write(wCase, 'importCommit', {}, { mappingKey: 'cases_csv' }, { commit: 'true' }));
+      expect((e as HttpException).getStatus()).toBe(409);
     });
 
     it('the pin cannot be read: 503 MER-SRV-0005, fail closed', async () => {
@@ -875,7 +959,8 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
       await expect(write(w)).resolves.toBe(true);
       w.state.pinned = null;
       const pinRepo = { findOne: async () => ({ tenantId: TID }), remove: async () => undefined };
-      await new ConfigPackService({} as any, pinRepo as any, {} as any).unpinFromTenant(TID, 'any');
+      // The unpin is audited before it happens (Anton, 2026-12-17), so the audit must answer.
+      await new ConfigPackService({} as any, pinRepo as any, { logEvent: async () => undefined } as any).unpinFromTenant(TID, 'any');
       await expect(write(w)).rejects.toBeInstanceOf(HttpException);
     });
 
@@ -890,7 +975,8 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
     });
   });
 
-  it('is on exactly the five ADR routes, and on no read', () => {
+  // Five ADR routes, plus the PUT alias, convert and import (Anton, 2026-12-17).
+  it('is on exactly the ADR routes plus PUT, convert and import, and on no read', () => {
     const { CrmController } = jest.requireActual('../crm/crm.controller');
     const { WorkflowController } = jest.requireActual('../workflow/workflow.controller');
     const { PaymentsController } = jest.requireActual('../billing/payments.controller');
@@ -898,7 +984,9 @@ describe('ADR 0037 D3: CountryPackGuard', () => {
       Object.getOwnPropertyNames(C.prototype).filter((m) =>
         (Reflect.getMetadata('__guards__', C.prototype[m]) ?? []).includes(CountryPackGuard),
       ).sort();
-    expect(guarded(CrmController)).toEqual(['createEntity', 'updateEntity']);
+    const { IntegrationsController } = jest.requireActual('../integrations/integrations.controller');
+    expect(guarded(CrmController)).toEqual(['convertEntity', 'createEntity', 'replaceEntity', 'updateEntity']);
+    expect(guarded(IntegrationsController)).toEqual(['runImport']);
     expect(guarded(WorkflowController)).toEqual(['transition']);
     expect(guarded(PaymentsController)).toEqual(['create', 'schedule']);
     expect(Reflect.getMetadata(COUNTRY_PACK_RECORD_TYPE, CrmController.prototype.createEntity)).toBe('body');
@@ -963,7 +1051,7 @@ describe('ADR 0037: concurrent pins keep one pin per vertical', () => {
         },
       },
     };
-    const svc = new ConfigPackService({ findOne: async ({ where }: any) => byId(where.id) ?? null } as any, pinRepo, {} as any);
+    const svc = new ConfigPackService({ findOne: async ({ where }: any) => byId(where.id) ?? null } as any, pinRepo, { logEvent: async () => undefined } as any);
     const au = packs.find((p) => p.code === 'au-immigration');
     const nz = packs.find((p) => p.code === 'nz-immigration');
     const results = await Promise.allSettled([

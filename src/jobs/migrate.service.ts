@@ -9,6 +9,7 @@ import { AddWatchlistEntries1754900000000 } from '../migrations/1754900000000-Ad
 import { AddJobRuns1755100000000 } from '../migrations/1755100000000-AddJobRuns';
 import { AddTenantSignupInvites1756800000000 } from '../migrations/1756800000000-AddTenantSignupInvites';
 import { AddAuthAttempts1757500000000 } from '../migrations/1757500000000-AddAuthAttempts';
+import { ExpandLeadIntakeReferredBy1757700000000 } from '../migrations/1757700000000-ExpandLeadIntakeReferredBy';
 
 export type MigrateTarget = 'control' | 'govx' | 'immistack';
 
@@ -158,6 +159,9 @@ export class MigrateService {
           // Tenant-scoped, so the dynamic loop covers it as well; listed so
           // the replay does not depend on that.
           new AddAuthAttempts1757500000000(),
+          // Not RLS: its columns and sync triggers are not on any entity, so
+          // synchronize() cannot create them (ADR 0028 M4, expand step).
+          new ExpandLeadIntakeReferredBy1757700000000(),
         ];
         const runner = ds.createQueryRunner();
         try {

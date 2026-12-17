@@ -51,6 +51,7 @@ import { AddDocumentReviewStatus1757300000000 } from '../migrations/175730000000
 import { NullDocumentVersionEncryptionKeys1757400000000 } from '../migrations/1757400000000-NullDocumentVersionEncryptionKeys';
 import { AddAuthAttempts1757500000000 } from '../migrations/1757500000000-AddAuthAttempts';
 import { AddTenantConfigPinUnique1757600000000 } from '../migrations/1757600000000-AddTenantConfigPinUnique';
+import { ExpandLeadIntakeReferredBy1757700000000 } from '../migrations/1757700000000-ExpandLeadIntakeReferredBy';
 
 /**
  * Every migration, bundled. The Vercel serverless bundle cannot glob the
@@ -158,4 +159,5 @@ export const ALL_MIGRATIONS = [
   // carries the same index for the empty-database bootstrap. Registered in the
   // same change as the migration file. NOT YET APPLIED anywhere.
   AddTenantConfigPinUnique1757600000000,
+  ExpandLeadIntakeReferredBy1757700000000,
 ];

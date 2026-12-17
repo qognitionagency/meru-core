@@ -29,7 +29,7 @@ encryption-key ruling, verification greps), [`provision-a-database.md`](provisio
 | **Auto-deploy** | **on** (`autoDeploy: yes`, trigger `commit`) | **off** (`autoDeploy: no`, trigger `off`) |
 | Last deploy seen | all four `live`; API `1630214`, frontends `a0eba45` | all four `live`; same commits; **each service has exactly one deploy** (see section 8) |
 | Database | Neon project `meru-dev` (`divine-mud-63739668`, `aws-us-east-2`, Postgres 18), branch `main`, endpoint `ep-calm-dew-bd0oeiv2` | Neon endpoint `ep-small-darkness-aeyx0p5j`, `us-east-2`, database `neondb`, Postgres **18.7** (measured). **Its Neon project is not in the Neon org the CLI is signed into** (section 8) |
-| Migrations applied | **54** (last `1757700000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
+| Migrations applied | **55** (last `1757800000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
 | Data | synthetic: tenants `demo`, `xt-alpha-19305`, `xt-bravo-2311`; 6 users; `watchlist_entries` **0** | real accounts: 4 tenants, 7 users; `watchlist_entries` 31,773 (stale, section 5) |
 | Config packs stored | 10; **measured 2026-12-17:** immigration `2.13.0`, au `2.11.0`, ca/uk/nz `2.7.0`, grc and four GRC overlays `2.1.0` (= the files at `ba5225d`) | 10, immigration `2.10.0` as of 2026-11-17 `[UNVERIFIED: not re-read; the loader is skipped, so production holds the old rows until a reload]` |
 | Health today | 200, `database: up`, capabilities 1 live / 0 degraded / 13 unconfigured | 200, `database: up`, capabilities 3 live / 0 degraded / 11 unconfigured |
@@ -254,6 +254,54 @@ with a NULL `partner`) were inserted as the owner **before** the first forward r
 - **Not rehearsed:** an old-code writer and a new-code writer in flight together `[UNVERIFIED]`, production, and the
   empty-database replay by `MigrateService` `[UNVERIFIED]`. Production stays at 52 migrations
   `[UNVERIFIED: not re-read]`; run this one there with the production steps above, after a fresh dump.
+
+**Dated fact, 2026-12-17 (UTC; 2026-12-18 IST): `1757800000000-AddFirmSetup` (ADR 0035 slice 1, M6) was rehearsed forward,
+back, forward on dev only, before its code was pushed.** Luke had rehearsed it only on a throwaway local Postgres; this is
+its first run on Neon. Target proven first: both the owner and the `meru_app` URL read `ep-calm-dew-bd0oeiv2`, direct,
+not a pooler, not `ep-small-darkness`; from `.env.staging`, CLI run from an empty directory so `meru-core/.env`
+(production) was never loaded. **Restore point:** Neon branch `pre-m6-rehearsal-20261218` (`br-little-hat-bdhde2wn`),
+created 2026-12-17T20:02:44Z from `meru-dev` `main` with `--no-compute --no-secrets`; not deleted (the M4 branch
+`pre-m4-rehearsal-20261218` also still exists; `[UNVERIFIED: free-plan branch limit]`).
+- **Before (measured):** 54 applied, this the only pending one; none of the four tables, no function
+  `app.tenant_bank_accounts_immutable`; 70 public tables, 69 with ENABLE and FORCE RLS; `tenants` 15 columns, **8 rows**
+  (1 active, 7 trial), **0 carrying the legacy `settings.branding.onboardingComplete` flag, 2 carrying a branding
+  timezone**; md5 of every `tenants` row recorded.
+- **Forward:** 55 applied. All four tables (`tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts`, `import_runs`)
+  have ENABLE and FORCE RLS and a `tenant_isolation` policy FOR ALL with USING and WITH CHECK on `"tenantId"`; `meru_app`
+  holds SELECT, INSERT, UPDATE and neither DELETE nor TRUNCATE on each (`has_table_privilege`); the BEFORE UPDATE trigger
+  and its function exist; the two partial unique indexes exist. Public tables 74, forced 73. **Backfill:**
+  `tenant_profiles` 2 rows (each timezone equals the branding timezone), `tenant_onboarding` 0 rows (equal to the 0
+  flagged), every backfilled row `completedAt` and `completedBy` NULL (vacuous on 0 rows). `tenants`: same columns and
+  the same md5 of every row, so unchanged.
+- **Legacy-flag backfill, simulated because dev has no flagged firm:** in a transaction that was **rolled back**, one
+  tenant was flagged, the migration's own `INSERT ... SELECT` was run twice: 1 row inserted then 0 on replay, with
+  `completedViaLegacyFlag` true and `completedAt` and `completedBy` NULL; afterwards `tenant_onboarding` held 0 rows and
+  `tenants` was identical. Nothing persisted. `[UNVERIFIED: the backfill against a firm that really carries the flag;
+  production has 4 firms and its flags were not read.]`
+- **Cross-tenant, as `meru_app` (no `BYPASSRLS`) with tenant A bound** (two synthetic `sim-harbour-*` dev tenants with no
+  profile or onboarding row): own-tenant INSERT into all four tables allowed; INSERT of a row for tenant B refused
+  (SQLSTATE 42501, "violates row-level security policy") on all four; a SELECT sees exactly A's one marked row and none
+  of B's, and B's import run is not readable by its id; an UPDATE of B's row affects 0 rows and B's row is unchanged;
+  DELETE is refused on all four (42501, permission denied). **Trigger:** an UPDATE of `accountName` or
+  `detailsCiphertext` is refused (23000), an UPDATE of `status` is allowed, and the owner role is refused too. 24 checks,
+  0 failed.
+- **Wrote and removed:** marked rows `M6-REHEARSAL-DELETE-ME`: 1 row per table for tenant A (inserted as `meru_app`) and 1
+  row per table for tenant B (inserted as owner, to be the "someone else's data"), 8 rows in all per pass; deleted as
+  owner by marker, with counts back to backfill-only (profiles 2, onboarding 0, bank accounts 0, import runs 0). Four
+  cross-tenant inserts were refused and so wrote nothing. `meru_app` cannot delete, so the owner role did the cleanup.
+- **`down()` (`migration:revert`, this migration only):** all four tables and the function are gone; the whole
+  snapshot (tables, function, triggers, policies, `tenants` columns and the md5 of every row, public-table counts,
+  `migrations`) was identical (JSON string comparison) to the one taken before the forward run: 54 applied, latest
+  `1757700000000`. **It drops tables with data:** this rehearsal had none worth keeping; on a firm that has entered
+  bank details it destroys them (ADR 0035 section 7: export first or forward-fix only).
+- **Forward again:** the same checks passed (12 structure and backfill, 24 cross-tenant, cleanup), structure identical to
+  the first forward run, `tenants` unchanged. Dev left at **55** applied, latest `1757800000000`, the four tables present.
+  `/api/v1/health` 200 `"database":"up"`, `/api/v1/health/ready` 200 afterwards.
+- **`npm run rls:verify` was not run.** It writes and deletes fixture rows in `universal_entities` and does not cover
+  these four tables; the cross-tenant checks above are the equivalent for them. [UNVERIFIED: rls:verify and
+  scripts/smoke/cross-tenant.sh against the new code, which is not deployed.]
+- **Not rehearsed:** the running dev API against these tables (the code is not pushed), `MigrateService`'s empty-database
+  replay `[UNVERIFIED]`, and production, which stays at 52 migrations `[UNVERIFIED: not re-read]`.
 
 **Dev (writes to dev only).**
 ```bash

@@ -249,3 +249,58 @@ describe('RuleEvaluatorService — a missing date must not satisfy a comparison'
     expect(context.visaExpiry_daysUntil).toBe(10);
   });
 });
+
+/**
+ * Owen's gate, 2026-12-17. `in` was not guarded: `{"in": [{"var": "x"}, [...]]}`
+ * over a record without `x` is false, so `{"!": {"in": ...}}` ("not a 600")
+ * was TRUE for every record with no subclass, and a `not in` transition opened
+ * for every case. Membership now joins the numeric comparisons: a missing
+ * operand makes the rule unknown. Equality and negation directly on a `var`
+ * keep their meaning for absence ("VAC status is not `verified`", "the
+ * certificate has not been received"), which shipped rules rely on.
+ */
+describe('RuleEvaluatorService — membership over a missing variable is unknown', () => {
+  const service = new RuleEvaluatorService();
+  const notIn600 = { '!': { in: [{ var: 'visaSubclass' }, ['600']] } };
+
+  it('matches() no longer fires a negated `in` over an absent variable', () => {
+    expect(service.matches(notIn600, {})).toBe(false);
+    expect(service.matches({ in: [{ var: 'visaSubclass' }, ['500']] }, {})).toBe(false);
+  });
+
+  it('still evaluates `in` when the variable is present', () => {
+    expect(service.matches(notIn600, { visaSubclass: '482' })).toBe(true);
+    expect(service.matches(notIn600, { visaSubclass: '600' })).toBe(false);
+  });
+
+  it('decide() is three-valued: true, false, or null for unknown', () => {
+    expect(service.decide(notIn600, {})).toBeNull();
+    expect(service.decide(notIn600, { visaSubclass: '482' })).toBe(true);
+    expect(service.decide(notIn600, { visaSubclass: '600' })).toBe(false);
+    expect(service.decide({ '>': [{ var: 'dependents' }, 0] }, {})).toBeNull();
+    expect(service.decide({ '>': [{ var: 'dependents' }, 0] }, { dependents: 1 })).toBe(true);
+  });
+
+  it('decide() is Kleene over and/or: a known false or true decides despite an unknown', () => {
+    const under18Student = {
+      and: [{ in: [{ var: 'visaSubclass' }, ['500']] }, { '<': [{ var: 'age' }, 18] }],
+    };
+    expect(service.decide(under18Student, { visaSubclass: '482' })).toBe(false);
+    expect(service.decide(under18Student, { visaSubclass: '500' })).toBeNull();
+    expect(service.decide(under18Student, { visaSubclass: '500', age: 16 })).toBe(true);
+    expect(service.decide({ or: [{ in: [{ var: 'x' }, ['a']] }, { '==': [1, 1] }] }, {})).toBe(true);
+  });
+
+  it('leaves absence meaningful to equality and to negation of a var (VAC rule, "not received")', () => {
+    const vacUnverified = { '!=': [{ var: 'vacStatus' }, 'verified'] };
+    expect(service.matches(vacUnverified, {})).toBe(true);
+    expect(service.decide(vacUnverified, {})).toBe(true);
+    expect(service.decide({ '!': { var: 'documentsReceivedAt' } }, {})).toBe(true);
+  });
+
+  it('GRC unaffected: membership over a promoted column that is always present evaluates as before', () => {
+    const open = { '!': { in: [{ var: 'status' }, ['resolved', 'closed', 'cancelled']] } };
+    expect(service.matches(open, { status: 'open' })).toBe(true);
+    expect(service.matches(open, { status: 'closed' })).toBe(false);
+  });
+});

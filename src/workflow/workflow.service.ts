@@ -510,9 +510,35 @@ export class WorkflowEngineService {
       relations: ['fromState', 'toState'],
     });
 
-    return transitions.filter((t) =>
-      this.evaluateConditions(t.conditions, instance.context),
-    );
+    // A pack condition is about the RECORD the instance works
+    // (`visaSubclass in ['500','485']`), and was evaluated only against
+    // `instance.context`, which is whatever the starter passed — so every
+    // condition read an absent variable and the `not in` branch always opened
+    // (Owen's gate, 2026-12-17). The record's facts are now the base, in the
+    // same shape the checklist reads (`RuleEvaluatorService.recordContext`),
+    // and `instance.context` still wins a clash, so an instance that carried
+    // its own facts (GRC's `screening.riskLevel`) routes exactly as before.
+    //
+    // Loaded only when some candidate carries a compiled condition, so a
+    // workflow without one costs no read. Tenant scope: `{ id, tenantId }`
+    // from the instance (itself tenant-filtered by the caller) plus RLS.
+    let context: Record<string, any> = instance.context ?? {};
+    const conditional = transitions.some((t) => {
+      // `jsonLogic` is written by PackWorkflowService into the jsonb column,
+      // beside the entity's typed `operator`/`rules` (see evaluateConditions).
+      const logic = (t.conditions as { jsonLogic?: unknown } | null)?.jsonLogic;
+      return logic !== undefined && logic !== true;
+    });
+    if (conditional && instance.entityId) {
+      const record = await this.entityRepo.findOne({
+        where: { id: instance.entityId, tenantId: instance.tenantId },
+      });
+      if (record) {
+        context = { ...RuleEvaluatorService.recordContext(record), ...context };
+      }
+    }
+
+    return transitions.filter((t) => this.evaluateConditions(t.conditions, context));
   }
 
   async getAvailableTransitions(

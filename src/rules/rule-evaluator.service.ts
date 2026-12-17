@@ -96,9 +96,12 @@ export class RuleEvaluatorService {
       // §5.2 is the same failure as one that flags nothing, because the alerts
       // get switched off either way.
       //
-      // Only numeric comparisons are guarded. Absence is meaningful to `!`,
-      // `!!` and `==`, where "the certificate has not been received" is exactly
-      // what a rule wants to say.
+      // Numeric comparisons and membership (`in`) are guarded. Absence is
+      // meaningful to `!`, `!!` and `==`/`!=`, where "the certificate has not
+      // been received" and "VAC status is not `verified`" are exactly what a
+      // rule wants to say. `in` was unguarded until 2026-12-17, and
+      // `{"!": {"in": [{"var": "matter.subclass"}, ["600"]]}}` was true for
+      // every record with no subclass (Owen's gate).
       const missing = this.missingComparisonVars(rule, context);
       if (missing.length) {
         this.logger.debug(
@@ -115,6 +118,76 @@ export class RuleEvaluatorService {
       );
       return false;
     }
+  }
+
+  /**
+   * Three-valued: `true`, `false`, or `null` when the answer depends on a
+   * variable the record does not carry. For a caller that must SHOW an
+   * unknown rather than collapse it to "no" — the document checklist, where
+   * dropping a requirement that may apply costs a refused application
+   * (CLAUDE.md §5.2, "unknown is never clear").
+   *
+   * Kleene over `and`/`or`/`!`/`!!`: a known `false` inside an `and` decides
+   * it, a known `true` inside an `or` decides it, and only otherwise does an
+   * unknown operand make the whole unknown. Every other node is a leaf, judged
+   * exactly as `matches` judges a whole rule: unknown if it reads a guarded
+   * variable the record lacks, else the truthiness of JsonLogic's answer.
+   * A rule that throws is unknown, not "no".
+   */
+  decide(rule: unknown, data: Record<string, unknown>): boolean | null {
+    if (rule === null || rule === undefined) return null;
+    try {
+      const context = this.augment(data);
+      const tri = (node: unknown): boolean | null => {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) {
+          return Boolean(jsonLogic.apply(node as jsonLogic.RulesLogic, context));
+        }
+        const entries = Object.entries(node as Record<string, unknown>);
+        if (entries.length !== 1) {
+          return Boolean(jsonLogic.apply(node as jsonLogic.RulesLogic, context));
+        }
+        const [op, raw] = entries[0];
+        const args = Array.isArray(raw) ? raw : [raw];
+        if (op === 'and' || op === 'or') {
+          const results = args.map(tri);
+          const decisive = op === 'and' ? false : true;
+          if (results.includes(decisive)) return decisive;
+          return results.includes(null) ? null : !decisive;
+        }
+        if (op === '!' || op === '!!') {
+          const r = tri(args[0]);
+          return r === null ? null : op === '!' ? !r : r;
+        }
+        if (this.missingComparisonVars(node, context).length) return null;
+        return Boolean(jsonLogic.apply(node as jsonLogic.RulesLogic, context));
+      };
+      return tri(rule);
+    } catch (err) {
+      this.logger.warn(
+        `Rule evaluation failed, treating as unknown: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The facts a pack condition about a record reads: its vertical attributes
+   * flattened to the top level (`{"var": "visaSubclass"}`), with the
+   * record's own `type` and `status` winning a clash. One shape for the
+   * checklist and for workflow transitions, so a condition cannot hold in one
+   * and not the other.
+   */
+  static recordContext(record: {
+    type?: unknown;
+    status?: unknown;
+    verticalAttributes?: unknown;
+  }): Record<string, unknown> {
+    const attrs =
+      record.verticalAttributes && typeof record.verticalAttributes === 'object'
+        ? (record.verticalAttributes as Record<string, unknown>)
+        : {};
+    return { ...attrs, type: record.type, status: record.status };
   }
 
   /**
@@ -135,13 +208,18 @@ export class RuleEvaluatorService {
     }
   }
 
-  /** Numeric comparisons, where a missing operand cannot be judged. */
+  /**
+   * Operators where a missing operand cannot be judged: the numeric
+   * comparisons, and membership. Equality is deliberately absent — see
+   * `matches`.
+   */
   private static readonly COMPARISON_OPS = new Set([
     '<',
     '<=',
     '>',
     '>=',
     'between',
+    'in',
   ]);
 
   /**

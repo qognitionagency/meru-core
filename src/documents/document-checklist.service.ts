@@ -33,6 +33,10 @@ export interface ChecklistItem {
   extraction: { enabled: boolean; fields: string[] } | null;
   /** Null when the request did not name an entity — "not asked", not "missing". */
   uploaded: boolean | null;
+  /** Whether the pack makes this requirement conditional (`appliesWhen`). */
+  conditional: boolean;
+  /** true / false / null = "may apply": conditional and unknown for this record. */
+  applies: boolean | null;
   documents: Array<{
     id: string;
     name: string;
@@ -130,22 +134,27 @@ export class DocumentChecklistService {
       ? await this.entityRepo.findOne({ where: { id: entityId, tenantId } })
       : null;
 
-    const context = entity
-      ? {
-          ...(entity.verticalAttributes ?? {}),
-          type: entity.type,
-          status: entity.status,
-        }
-      : null;
+    const context = entity ? RuleEvaluatorService.recordContext(entity) : null;
 
-    const types = allTypes.filter((t) => {
-      if (t.appliesWhen === undefined || t.appliesWhen === null) return true;
-      // Unknown, not excluded: a requirement we cannot evaluate must still be
-      // visible. Dropping it would quietly shorten the checklist, and a missing
-      // requirement costs a refused application.
-      if (!context) return true;
-      return this.rules.matches(t.appliesWhen, context);
-    });
+    // Three-valued, evaluated once per type. `null` (unknown) keeps the item,
+    // as "may apply": a requirement we cannot evaluate must still be visible.
+    // Dropping it would quietly shorten the checklist, and a missing
+    // requirement costs a refused application. Before 2026-12-17 this used
+    // the boolean `matches`, so an unknown was a "no" and the item vanished —
+    // 13 subclass requirements on every case, because the pack read a field
+    // nothing writes (Owen's gate).
+    const applies = new Map<PackDocumentType, boolean | null>();
+    for (const t of allTypes) {
+      applies.set(
+        t,
+        t.appliesWhen === undefined || t.appliesWhen === null
+          ? true
+          : context
+            ? this.rules.decide(t.appliesWhen, context)
+            : null,
+      );
+    }
+    const types = allTypes.filter((t) => applies.get(t) !== false);
 
     let byType = new Map<string, Document[]>();
     if (entityId) {
@@ -202,12 +211,7 @@ export class DocumentChecklistService {
          * rather than as a firm requirement.
          */
         conditional: t.appliesWhen !== undefined && t.appliesWhen !== null,
-        applies:
-          t.appliesWhen === undefined || t.appliesWhen === null
-            ? true
-            : context
-              ? this.rules.matches(t.appliesWhen, context)
-              : null,
+        applies: applies.get(t) ?? null,
         documents: docs.map((d) => ({
           id: d.id,
           name: d.name,
@@ -226,7 +230,10 @@ export class DocumentChecklistService {
       packVersion: pack.version,
       items,
       outstandingRequired: entityId
-        ? items.filter((i) => i.required && !i.uploaded).length
+        ? // A "may apply" item (applies: null) is not counted: the line reads
+          // "you still need N", which is a firm requirement, not a maybe.
+          items.filter((i) => i.required && !i.uploaded && i.applies === true)
+            .length
         : null,
     };
   }

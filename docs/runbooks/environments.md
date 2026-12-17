@@ -29,7 +29,7 @@ encryption-key ruling, verification greps), [`provision-a-database.md`](provisio
 | **Auto-deploy** | **on** (`autoDeploy: yes`, trigger `commit`) | **off** (`autoDeploy: no`, trigger `off`) |
 | Last deploy seen | all four `live`; API `1630214`, frontends `a0eba45` | all four `live`; same commits; **each service has exactly one deploy** (see section 8) |
 | Database | Neon project `meru-dev` (`divine-mud-63739668`, `aws-us-east-2`, Postgres 18), branch `main`, endpoint `ep-calm-dew-bd0oeiv2` | Neon endpoint `ep-small-darkness-aeyx0p5j`, `us-east-2`, database `neondb`, Postgres **18.7** (measured). **Its Neon project is not in the Neon org the CLI is signed into** (section 8) |
-| Migrations applied | **55** (last `1757800000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
+| Migrations applied | **56** (last `1757900000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
 | Data | synthetic: tenants `demo`, `xt-alpha-19305`, `xt-bravo-2311`; 6 users; `watchlist_entries` **0** | real accounts: 4 tenants, 7 users; `watchlist_entries` 31,773 (stale, section 5) |
 | Config packs stored | 10; **measured 2026-12-17:** immigration `2.13.0`, au `2.11.0`, ca/uk/nz `2.7.0`, grc and four GRC overlays `2.1.0` (= the files at `ba5225d`) | 10, immigration `2.10.0` as of 2026-11-17 `[UNVERIFIED: not re-read; the loader is skipped, so production holds the old rows until a reload]` |
 | Health today | 200, `database: up`, capabilities 1 live / 0 degraded / 13 unconfigured | 200, `database: up`, capabilities 3 live / 0 degraded / 11 unconfigured |
@@ -302,6 +302,31 @@ created 2026-12-17T20:02:44Z from `meru-dev` `main` with `--no-compute --no-secr
   scripts/smoke/cross-tenant.sh against the new code, which is not deployed.]
 - **Not rehearsed:** the running dev API against these tables (the code is not pushed), `MigrateService`'s empty-database
   replay `[UNVERIFIED]`, and production, which stays at 52 migrations `[UNVERIFIED: not re-read]`.
+
+**Dated fact, 2026-12-17 (UTC; 2026-12-18 IST): `1757900000000-AddSignupInvitePins` was run forward, back, forward on dev
+only, before the code that needs it is deployed.** It adds two nullable columns to `tenant_signup_invites`:
+`allowedCountry` varchar(2) and `firmName` varchar(120); `down()` drops both (`DROP COLUMN IF EXISTS`). Target proven first:
+owner and `meru_app` URLs both read `ep-calm-dew-bd0oeiv2`, direct, not a pooler, not `ep-small-darkness`; from
+`.env.staging`, CLI run from an empty directory so `meru-core/.env` (production) was never loaded. **Restore point:** Neon
+branch `pre-invitepins-rehearsal-20261218` (`br-lingering-glade-bd6sd6gq`), created 2026-12-17T21:09:43Z with
+`--no-compute --no-secrets`; not deleted.
+- **Before (measured):** 55 applied, this the only pending one; the table had 10 columns, **2 rows (both used, 0 unused)**,
+  ENABLE and FORCE RLS, one `tenant_isolation` policy, 5 indexes, no triggers; md5 of the rows recorded.
+- **Forward:** 56 applied. Both columns exist, nullable, no default, all NULL; the 2 existing rows identical on every old
+  column (md5); RLS flags, policy, indexes, triggers and `meru_app` grants unchanged; public tables 74, forced 73.
+- **Old code against the new columns** (the code is not deployed): `POST /api/v1/tenants/invitations` with no token
+  answered **401** before, in between and after, so the route is up. Only the unauthenticated 401 was observed; no mint or
+  redeem was exercised. `[UNVERIFIED: mint and signup redeem on old code with the columns present.]`
+- **`down()`:** columns gone, snapshot identical (JSON string comparison) to the one before the forward run: 55 applied,
+  latest `1757800000000`. **It drops data:** on a dev or production table holding unused invites that carry pins, those
+  pins are lost; this table's 2 rows were both used and carried none.
+- **Forward again:** identical to the first forward run. Dev left at **56** applied, latest `1757900000000`.
+  `/api/v1/health` 200 `"database":"up"`, `/api/v1/health/ready` 200.
+- **One interruption:** the first `migration:run` failed to start because `dist/` was being rebuilt by another process at
+  that moment (`data-source.js` not found). Nothing had run (applied count re-read: 55, no new columns). The retry, after
+  `dist/` was complete, passed. I did not build.
+- **Not run:** `npm run rls:verify` (needs `DATABASE_APP_URL` locally); production, still 52 migrations
+  `[UNVERIFIED: not re-read]`.
 
 **Dev (writes to dev only).**
 ```bash

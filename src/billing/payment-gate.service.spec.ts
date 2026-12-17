@@ -12,7 +12,7 @@ import { AuditAction, AuditSeverity } from '../audit/entities/audit-log.entity';
 /**
  * ADR 0030 — the server-side payment gate.
  *
- * One function, `assertMayLeaveStage`, decides whether a record may leave a
+ * One function, `assertMayMove`, decides whether a record may leave a
  * stage while charges are outstanding. These specs drive it through its
  * public surface with an in-memory `payments` table, so they say which rows
  * block, not what the query looks like.
@@ -66,6 +66,15 @@ const GRC_PACK = {
     ],
   },
 };
+
+/**
+ * ADR 0036 D3: a step armed by its own flag also refuses until a charge for
+ * it has been RAISED. The "does not count" cases below are about which rows
+ * BLOCK as outstanding, so each carries one paid charge tagged to the step,
+ * which is raised and blocks nothing. Not-raised is covered in
+ * `payment-gate-pass-and-raised.spec.ts`.
+ */
+const raised = () => charge({ entityId: MATTER, atStep: 'signup_payment', status: 'paid' });
 
 function build(opts: {
   pack?: unknown;
@@ -158,7 +167,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('lets a GRC record leave its stage with no payments query', async () => {
       const { gate, repo } = build({ pack: GRC_PACK });
       await expect(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({
             vertical: 'grc',
             record: { id: 'ob-1', type: 'obligation' },
@@ -172,7 +181,7 @@ describe('PaymentGateService (ADR 0030)', () => {
 
     it('treats a vertical with no pack at all as not gated, not as an error', async () => {
       const { gate, repo } = build({ pack: null });
-      await expect(gate.assertMayLeaveStage(check())).resolves.toBeNull();
+      await expect(gate.assertMayMove(check())).resolves.toBeNull();
       expect(repo.find).not.toHaveBeenCalled();
     });
 
@@ -181,7 +190,7 @@ describe('PaymentGateService (ADR 0030)', () => {
         rows: [charge({ entityId: MATTER })],
       });
       await expect(
-        gate.assertMayLeaveStage(check({ fromStage: 'disbursement' })),
+        gate.assertMayMove(check({ fromStage: 'disbursement' })),
       ).resolves.toBeNull();
       expect(repo.find).not.toHaveBeenCalled();
     });
@@ -189,7 +198,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('does not gate the same step id on a different entity type', async () => {
       const { gate } = build({ rows: [charge({ entityId: 'p-9' })] });
       await expect(
-        gate.assertMayLeaveStage(check({ record: { id: 'p-9', type: 'person' } })),
+        gate.assertMayMove(check({ record: { id: 'p-9', type: 'person' } })),
       ).resolves.toBeNull();
     });
   });
@@ -199,7 +208,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       const c = charge({ entityId: MATTER, amountMinor: '33000' });
       const { gate } = build({ rows: [c] });
 
-      const err = await refusal(gate.assertMayLeaveStage(check()));
+      const err = await refusal(gate.assertMayMove(check()));
 
       expect(err).toBeInstanceOf(ConflictException);
       expect(err.getStatus()).toBe(409);
@@ -236,26 +245,26 @@ describe('PaymentGateService (ADR 0030)', () => {
 
     it('serialises amountMinor as a number, the same JSON type GET /payments items use', async () => {
       const { gate } = build({ rows: [charge({ entityId: MATTER, amountMinor: '120' })] });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(typeof b.details.blocking[0].amountMinor).toBe('number');
       expect(typeof b.details.totals[0].amountMinor).toBe('number');
     });
 
     it('counts failed charges as outstanding', async () => {
       const { gate } = build({ rows: [charge({ entityId: MATTER, status: 'failed' })] });
-      expect(body(await refusal(gate.assertMayLeaveStage(check()))).details.blocking).toHaveLength(1);
+      expect(body(await refusal(gate.assertMayMove(check()))).details.blocking).toHaveLength(1);
     });
 
     it.each(['paid', 'cancelled', 'refunded'] as const)('does not count a %s charge', async (status) => {
-      const { gate } = build({ rows: [charge({ entityId: MATTER, status })] });
-      await expect(gate.assertMayLeaveStage(check())).resolves.toBeNull();
+      const { gate } = build({ rows: [charge({ entityId: MATTER, status }), raised()] });
+      await expect(gate.assertMayMove(check())).resolves.toBeNull();
     });
 
     it('never counts an outbound row — the firm\'s own spending does not hold up a matter', async () => {
       const { gate } = build({
-        rows: [charge({ entityId: MATTER, direction: 'outbound', clientId: null })],
+        rows: [charge({ entityId: MATTER, direction: 'outbound', clientId: null }), raised()],
       });
-      await expect(gate.assertMayLeaveStage(check())).resolves.toBeNull();
+      await expect(gate.assertMayMove(check())).resolves.toBeNull();
     });
 
     it('counts an unattached charge on the client, under either stored id', async () => {
@@ -265,31 +274,31 @@ describe('PaymentGateService (ADR 0030)', () => {
           charge({ entityId: null, clientId: PERSON, amountMinor: '200' }),
         ],
       });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.blocking).toHaveLength(2);
       expect(b.details.totals).toEqual([{ currency: 'AUD', amountMinor: 300 }]);
     });
 
     it('does not count a charge attached to another matter of the same client', async () => {
       const { gate } = build({
-        rows: [charge({ entityId: OTHER_MATTER, clientId: PERSON_USER })],
+        rows: [charge({ entityId: OTHER_MATTER, clientId: PERSON_USER }), raised()],
       });
-      await expect(gate.assertMayLeaveStage(check())).resolves.toBeNull();
+      await expect(gate.assertMayMove(check())).resolves.toBeNull();
     });
 
     it('counts a charge due at this step, and not one due at another', async () => {
       const here = charge({ entityId: MATTER, atStep: 'signup_payment' });
       const later = charge({ entityId: MATTER, atStep: 'lodgement_fee' });
       const { gate } = build({ rows: [here, later] });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.blocking.map((x: any) => x.id)).toEqual([here.id]);
     });
 
     it('never counts another tenant\'s rows', async () => {
       const { gate } = build({
-        rows: [charge({ tenantId: 't-other', entityId: MATTER })],
+        rows: [charge({ tenantId: 't-other', entityId: MATTER }), raised()],
       });
-      await expect(gate.assertMayLeaveStage(check())).resolves.toBeNull();
+      await expect(gate.assertMayMove(check())).resolves.toBeNull();
     });
 
     it('totals per currency and never sums across currencies', async () => {
@@ -300,7 +309,7 @@ describe('PaymentGateService (ADR 0030)', () => {
           charge({ entityId: MATTER, amountMinor: '25', currency: 'AUD' }),
         ],
       });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.totals).toEqual([
         { currency: 'AUD', amountMinor: 125 },
         { currency: 'NZD', amountMinor: 50 },
@@ -311,7 +320,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('says truncated, and keeps 100 rows, when more than 100 block', async () => {
       const rows = Array.from({ length: 105 }, () => charge({ entityId: MATTER }));
       const { gate, repo } = build({ rows });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.truncated).toBe(true);
       expect(b.details.blocking).toHaveLength(100);
       expect((repo.find.mock.calls[0][0] as any).take).toBe(101);
@@ -322,7 +331,7 @@ describe('PaymentGateService (ADR 0030)', () => {
         rows: [charge({ entityId: null, clientId: PERSON_USER })],
       });
       const err = await refusal(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({ clientRefsBefore: [PERSON], clientRefsAfter: ['person-unrelated'] }),
         ),
       );
@@ -334,7 +343,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('refuses with client_not_linked when the client attribute is empty before and after', async () => {
       const { gate } = build({ rows: [] });
       const b = body(
-        await refusal(gate.assertMayLeaveStage(check({ clientRefsBefore: [], clientRefsAfter: [''] }))),
+        await refusal(gate.assertMayMove(check({ clientRefsBefore: [], clientRefsAfter: [''] }))),
       );
       expect(b.details.reason).toBe('client_not_linked');
       expect(b.details.clientScope).toBe('not_linked');
@@ -351,7 +360,7 @@ describe('PaymentGateService (ADR 0030)', () => {
           charge({ entityId: MATTER }),
         ],
       });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.clientScope).toBe('not_declared');
       expect(b.details.blocking).toHaveLength(1);
       expect(payments.clientIdsForRead).not.toHaveBeenCalled();
@@ -361,7 +370,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       const { gate } = build();
       const b = body(
         await refusal(
-          gate.assertMayLeaveStage(
+          gate.assertMayMove(
             check({ path: 'workflow', record: null, entityType: 'case' }),
           ),
         ),
@@ -393,7 +402,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       const portion = charge({ entityId: MATTER, atStep: 'lodgement', planKey: 'staged' });
       const { gate, feeSchedule, repo } = build({ pack: planPack, arrears: [portion] });
       const b = body(
-        await refusal(gate.assertMayLeaveStage(check({ fromStage: 'lodgement' }))),
+        await refusal(gate.assertMayMove(check({ fromStage: 'lodgement' }))),
       );
       expect(feeSchedule.arrearsBlocking).toHaveBeenCalledWith(T, 'immigration', MATTER, 'lodgement');
       expect(b.details.blocking.map((x: any) => x.id)).toEqual([portion.id]);
@@ -408,7 +417,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       ];
       const portion = charge({ entityId: MATTER, atStep: 'signup_payment', planKey: 'staged' });
       const { gate } = build({ pack, rows: [portion], arrears: [portion] });
-      const b = body(await refusal(gate.assertMayLeaveStage(check())));
+      const b = body(await refusal(gate.assertMayMove(check())));
       expect(b.details.blocking).toHaveLength(1);
     });
   });
@@ -420,7 +429,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       ['the client ids', { clientIdsThrow: true }],
     ])('when %s cannot be read', async (_what, opts) => {
       const { gate } = build({ rows: [], ...opts });
-      const err = await refusal(gate.assertMayLeaveStage(check()));
+      const err = await refusal(gate.assertMayMove(check()));
       expect(err).toBeInstanceOf(ServiceUnavailableException);
       expect(body(err).code).toBe(MeruErrorCode.PAYMENT_GATE_UNAVAILABLE);
       expect(body(err).code).toBe('MER-SRV-0005');
@@ -431,7 +440,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('is not waived by a firm_admin override', async () => {
       const { gate, audit } = build({ paymentsThrow: true });
       const err = await refusal(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({
             actor: { id: 'fa-1', roles: ['firm_admin'] },
             override: { reason: 'client paid in cash at reception' },
@@ -453,7 +462,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     // the save then fails, a not_applied row follows instead.
     it('lets a firm_admin through on a strict request row, and writes no CRITICAL row yet', async () => {
       const { gate, audit } = blocked();
-      const handle = await gate.assertMayLeaveStage(
+      const handle = await gate.assertMayMove(
         check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
       );
       expect(handle).not.toBeNull();
@@ -468,7 +477,7 @@ describe('PaymentGateService (ADR 0030)', () => {
 
     it('writes the CRITICAL overridden row when the caller reports the change applied', async () => {
       const { gate, audit } = blocked();
-      const handle = await gate.assertMayLeaveStage(
+      const handle = await gate.assertMayMove(
         check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
       );
       await handle!.applied();
@@ -499,7 +508,7 @@ describe('PaymentGateService (ADR 0030)', () => {
 
     it('writes a not_applied row, and never the CRITICAL row, when the change fails', async () => {
       const { gate, audit } = blocked();
-      const handle = await gate.assertMayLeaveStage(
+      const handle = await gate.assertMayMove(
         check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
       );
       await handle!.notApplied(new Error('save failed'));
@@ -511,7 +520,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('refuses the change when the override cannot be audited', async () => {
       const { gate } = build({ rows: [charge({ entityId: MATTER })], auditThrows: true });
       const err = await refusal(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
         ),
       );
@@ -521,7 +530,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('also waives client_not_linked', async () => {
       const { gate, audit } = build({ rows: [] });
       await expect(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({
             clientRefsBefore: [],
             clientRefsAfter: [],
@@ -534,8 +543,8 @@ describe('PaymentGateService (ADR 0030)', () => {
     });
 
     it('is ignored, and nothing audited, when the gate would not have blocked', async () => {
-      const { gate, audit } = build({ rows: [] });
-      const handle = await gate.assertMayLeaveStage(
+      const { gate, audit } = build({ rows: [raised()] });
+      const handle = await gate.assertMayMove(
         check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
       );
       expect(handle).toBeNull();
@@ -550,7 +559,7 @@ describe('PaymentGateService (ADR 0030)', () => {
       for (const rows of [[charge({ entityId: MATTER })], []]) {
         const { gate, audit } = build({ rows });
         const err = await refusal(
-          gate.assertMayLeaveStage(check({ actor: { id: 'x', roles }, override: { reason } })),
+          gate.assertMayMove(check({ actor: { id: 'x', roles }, override: { reason } })),
         );
         expect(err).toBeInstanceOf(ForbiddenException);
         expect(body(err).code).toBe(MeruErrorCode.AUTH_INSUFFICIENT_ROLE);
@@ -561,7 +570,7 @@ describe('PaymentGateService (ADR 0030)', () => {
     it('is 403 for an impersonation session, even one acting as a firm_admin', async () => {
       const { gate, audit } = blocked();
       const err = await refusal(
-        gate.assertMayLeaveStage(
+        gate.assertMayMove(
           check({
             actor: {
               id: 'fa-1',
@@ -583,6 +592,8 @@ describe('PaymentGateService (ADR 0030)', () => {
       await expect(gate.bindingFor('immigration', 'case')).resolves.toEqual({
         stageAttribute: 'matter.stage',
         clientAttribute: 'matter.clientId',
+        // ADR 0036 D2: the bound workflow's step ids, in its order.
+        knownSteps: ['cost_agreement', 'signup_payment', 'portal_access', 'disbursement'],
       });
     });
 

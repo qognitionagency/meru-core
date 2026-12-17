@@ -14,7 +14,7 @@ import {
 } from './entities/universal-entity.entity';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { SearchService } from '../search/search.service';
-import { CreateEntityInput } from '../common/types';
+import { CreateEntityInput, MeruErrorCode } from '../common/types';
 import { DocumentHubService } from '../documents/document-hub.service';
 import { deepMerge } from '../common/deep-merge';
 import { toCsv } from '../common/csv';
@@ -900,18 +900,46 @@ export class CrmService {
           binding.stageAttribute,
         );
         const to = PaymentGateService.readAttribute(merged, binding.stageAttribute);
-        if (typeof from === 'string' && from !== '' && to !== from) {
+        // An empty string is no stage, on both sides, as it always was here.
+        const fromStage = typeof from === 'string' && from !== '' ? from : null;
+        const cleared = to === null || to === undefined || to === '';
+        const toStage = cleared ? null : to;
+        // ADR 0036 D2: a value the pack does not declare names no step, so
+        // the gate could not place it. Refused before the gate, PATCH only
+        // (the workflow path can only reach declared states). Clearing stays
+        // allowed. Only when the stage actually moves: a stored legacy value
+        // is not re-checked by an unrelated edit.
+        if (
+          toStage !== from &&
+          !cleared &&
+          (typeof toStage !== 'string' || !binding.knownSteps.includes(toStage))
+        ) {
+          throw new BadRequestException({
+            code: MeruErrorCode.VALIDATION_INVALID_ENUM_VALUE,
+            message: `Stage '${String(toStage)}' is not declared by the pack.`,
+            details: {
+              stageAttribute: binding.stageAttribute,
+              value: toStage,
+              allowed: binding.knownSteps,
+            },
+          });
+        }
+        // Gated when the stored stage was a step and it changes (0030 D3,
+        // a departure, clearing included), and now also when there was no
+        // stage and one is set (0036 D2: unknown position, every gated step
+        // before the target is checked).
+        if (fromStage !== toStage && (fromStage !== null || toStage !== null)) {
           const clientOf = (attrs: unknown) =>
             binding.clientAttribute
               ? [PaymentGateService.readAttribute(attrs, binding.clientAttribute)]
               : [];
-          gateOverride = await this.paymentGate.assertMayLeaveStage({
+          gateOverride = await this.paymentGate.assertMayMove({
             tenantId,
             vertical: vertical ?? null,
             path: 'patch',
             record: { id: entity.id, type: entity.type },
-            fromStage: from,
-            toStage: typeof to === 'string' ? to : null,
+            fromStage,
+            toStage: toStage as string | null,
             clientRefsBefore: clientOf(entity.verticalAttributes),
             clientRefsAfter: clientOf(merged),
             actor,

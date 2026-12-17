@@ -9,7 +9,7 @@ import { TransitionDto } from './dto/transition.dto';
 
 /**
  * ADR 0030 D3, workflow path: `WorkflowEngineService.transition` asks
- * `PaymentGateService.assertMayLeaveStage` — the same function the PATCH
+ * `PaymentGateService.assertMayMove` — the same function the PATCH
  * path asks — instead of `FeeScheduleService.arrearsBlocking` directly. The
  * refusal changes from 400 to 409 `MER-RES-0006`.
  *
@@ -179,19 +179,21 @@ describe('WorkflowEngineService.transition — payment gate (ADR 0030)', () => {
       entityType: 'case',
       fromState: 'signup_payment',
       record: caseRecord('person-1'),
+      // ADR 0036 D3: a raised (paid) charge for the step, so the move proceeds.
+      rows: [charge({ tenantId: T, entityId: MATTER, atStep: 'signup_payment', status: 'paid' })],
     });
     await service.transition(staff);
     expect(entityRepo.findOne).toHaveBeenCalledWith({ where: { id: MATTER, tenantId: T } });
   });
 
-  it('moves once nothing is outstanding', async () => {
+  it('moves once nothing is outstanding and the step\'s charge was raised (ADR 0036 D3)', async () => {
     const { service, update } = build({
       pack: IMMI_PACK,
       vertical: 'immigration',
       entityType: 'case',
       fromState: 'signup_payment',
       record: caseRecord('person-1'),
-      rows: [charge({ tenantId: T, entityId: MATTER, status: 'paid' })],
+      rows: [charge({ tenantId: T, entityId: MATTER, atStep: 'signup_payment', status: 'paid' })],
     });
     await service.transition(staff);
     expect(update).toHaveBeenCalledTimes(1);

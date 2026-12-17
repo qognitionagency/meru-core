@@ -215,6 +215,36 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
    * element declare them (ADR 0030 D1 schema change), Zod strips them before
    * this runs and there is nothing to check.
    */
+  /**
+   * ADR 0036 D3.1 item 6: `<workflowId>.<stepId>` for every step armed by
+   * `paymentGate: true` that no `fees[].atStep` and no
+   * `paymentPlans[].stages[].atStep` names. Such a step is still refused with
+   * `charge_not_raised` until a charge is raised by hand or waived, so this
+   * is a warning for the pack author, never a refusal. Empty for a pack with
+   * no gated step (every GRC pack).
+   */
+  static unchargedGatedSteps(pack: ConfigPackDefinition): string[] {
+    const p = pack as {
+      workflows?: Array<{ id?: string; steps?: Array<{ id?: string; paymentGate?: boolean }> }>;
+      fees?: Array<{ atStep?: string }>;
+      paymentPlans?: Array<{ stages?: Array<{ atStep?: string }> }>;
+    };
+    const named = new Set<string>();
+    for (const f of p.fees ?? []) if (typeof f?.atStep === 'string') named.add(f.atStep);
+    for (const plan of p.paymentPlans ?? []) {
+      for (const st of plan?.stages ?? []) if (typeof st?.atStep === 'string') named.add(st.atStep);
+    }
+    const out: string[] = [];
+    for (const w of p.workflows ?? []) {
+      for (const st of w?.steps ?? []) {
+        if (st?.paymentGate === true && typeof st.id === 'string' && !named.has(st.id)) {
+          out.push(`${w.id ?? '?'}.${st.id}`);
+        }
+      }
+    }
+    return out;
+  }
+
   static stageBindingProblems(pack: ConfigPackDefinition): string[] {
     const workflows = ((pack as { workflows?: unknown[] }).workflows ??
       []) as Array<{
@@ -459,6 +489,16 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         if (gateProblems.length) {
           report.errors.push(`${file}: ${gateProblems.join('; ')}`);
           continue;
+        }
+
+        // ADR 0036 D3.1 item 6: warn, do not refuse.
+        const uncharged = ConfigPackLoaderService.unchargedGatedSteps(result.data);
+        if (uncharged.length) {
+          this.logger.warn(
+            `${result.data.code}: payment-gated step(s) with no fee or plan stage ` +
+              `declaring them: ${uncharged.join(', ')}. Each is refused ` +
+              `(charge_not_raised) until a charge is raised by hand or waived.`,
+          );
         }
 
         // Second referential check Zod cannot express — ADR 0011 §2.3. An

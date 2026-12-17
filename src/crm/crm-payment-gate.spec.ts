@@ -9,7 +9,7 @@ import type { Actor } from '../common/access';
 
 /**
  * ADR 0030 D3, PATCH path: `PATCH /crm/entities/:id` that changes the pack's
- * `stageAttribute` asks the same `PaymentGateService.assertMayLeaveStage` the
+ * `stageAttribute` asks the same `PaymentGateService.assertMayMove` the
  * workflow transition asks. Before this the PATCH path checked nothing, and
  * ImmiStack falls back to it whenever a matter has no workflow instance — so
  * the browser was the only payment gate that ran.

@@ -225,13 +225,29 @@ describe('Payment gate on the shipped AU pack (ADR 0030 D1)', () => {
       expect(save).not.toHaveBeenCalled();
     });
 
-    it('ADR 0030 D2: no charge ever raised and the client linked = nothing owed, the move saves', async () => {
+    // ADR 0036 D3 (accepted 2026-12-17) REPLACES 0030 D2's "never raised =
+    // nothing owed": a flagged step cannot be left until its charge is raised.
+    it('ADR 0036 D3: no charge ever raised and the client linked = refused charge_not_raised', async () => {
       const { err, save, paymentRepo } = await patchOff(
         base({ stage: 'signup_payment', clientId: 'person-1' }),
         [],
       );
-      expect(err).toBeUndefined();
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(((err as HttpException).getResponse() as any).details).toMatchObject({
+        reason: 'charge_not_raised',
+        passedStage: null,
+        expected: [{ source: 'plan', key: 'staged_482', label: 'On engagement' }],
+      });
       expect(paymentRepo.find).toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+    });
+
+    it('ADR 0036 D3: the step\'s charge raised and paid, the move saves', async () => {
+      const { err, save } = await patchOff(
+        base({ stage: 'signup_payment', clientId: 'person-1' }),
+        [charge({ tenantId: T, entityId: 'rec-2', atStep: 'signup_payment', status: 'paid' })],
+      );
+      expect(err).toBeUndefined();
       expect(save).toHaveBeenCalledTimes(1);
     });
 

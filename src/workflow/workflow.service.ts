@@ -655,7 +655,7 @@ export class WorkflowEngineService {
           : undefined;
       }
 
-      gateOverride = await this.paymentGate.assertMayLeaveStage({
+      gateOverride = await this.paymentGate.assertMayMove({
         tenantId: instance.tenantId,
         vertical,
         path: 'workflow',

@@ -44,7 +44,7 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
       tokenHash: LeadIntakeService.digest(TOKEN),
       tokenPrefix: TOKEN.slice(0, 12),
       defaultChannel: null,
-      defaultPartner: null,
+      defaultReferredBy: null,
       maxPerHour: 60,
       windowStartedAt: null,
       windowCount: 0,
@@ -211,7 +211,7 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
             campaign: 'au-skilled-q3',
             referrer: 'https://www.google.com/',
             landingPage: 'https://example.com.au/189',
-            partner: 'alpha-agents',
+            referredBy: 'alpha-agents',
           }),
         }),
       );
@@ -220,12 +220,12 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
         intakeCampaign: 'au-skilled-q3',
         intakeReferrer: 'https://www.google.com/',
         intakeLandingPage: 'https://example.com.au/189',
-        intakePartner: 'alpha-agents',
+        intakeReferredBy: 'alpha-agents',
       });
       expect(submissions[0]).toMatchObject({
         channel: 'website',
         campaign: 'au-skilled-q3',
-        partner: 'alpha-agents',
+        referredBy: 'alpha-agents',
       });
     });
 
@@ -243,15 +243,15 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
 
     it('lets the key pin attribution the body cannot override', async () => {
       const { service, created } = harness({
-        key: { defaultChannel: 'referral', defaultPartner: 'alpha-agents' },
+        key: { defaultChannel: 'referral', defaultReferredBy: 'alpha-agents' },
       });
       await capture(
         service,
-        input({ dto: body({ channel: 'website', partner: 'someone-else' }) }),
+        input({ dto: body({ channel: 'website', referredBy: 'someone-else', partner: 'another' } as any) }),
       );
       expect(created[0].dto.verticalAttributes).toMatchObject({
         intakeChannel: 'referral',
-        intakePartner: 'alpha-agents',
+        intakeReferredBy: 'alpha-agents',
       });
     });
 
@@ -265,6 +265,55 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
       expect(
         'intakeConsent' in second.created[0].dto.verticalAttributes,
       ).toBe(false);
+    });
+  });
+
+  /**
+   * ADR 0028 D8 and §7 row 91 (Release C). "Partner" now names a tier of the
+   * platform, so lead intake stops using it for the person or business that
+   * referred a lead: that is `referredBy`. `referrer` stays what it already
+   * was, the page referrer URL. The old `partner` field is still accepted
+   * (existing web forms and imports) and lands in `referredBy`.
+   */
+  describe('§7 row 91: referrer (a URL) and referredBy (a person) are separate', () => {
+    it('both sent: intakeReferrer and intakeReferredBy both stored, neither overwrites the other', async () => {
+      const { service, created, submissions } = harness();
+      await capture(service, input({ dto: body({ referrer: 'https://www.google.com/', referredBy: 'Alpha Agents' } as any) }));
+      const attrs = created[0].dto.verticalAttributes;
+      expect(attrs.intakeReferrer).toBe('https://www.google.com/');
+      expect(attrs.intakeReferredBy).toBe('Alpha Agents');
+      expect(submissions[0]).toMatchObject({ referrer: 'https://www.google.com/', referredBy: 'Alpha Agents' });
+    });
+
+    it('only the deprecated `partner`: it lands in intakeReferredBy and the referredBy column', async () => {
+      const { service, created, submissions } = harness();
+      await capture(service, input({ dto: body({ referrer: 'https://www.google.com/', partner: 'Alpha Agents' }) }));
+      const attrs = created[0].dto.verticalAttributes;
+      expect(attrs.intakeReferredBy).toBe('Alpha Agents');
+      expect(attrs.intakeReferrer).toBe('https://www.google.com/');
+      expect(submissions[0]).toMatchObject({ referredBy: 'Alpha Agents', referrer: 'https://www.google.com/' });
+    });
+
+    it('both `referredBy` and `partner` sent: referredBy wins', async () => {
+      const { service, created } = harness();
+      await capture(service, input({ dto: body({ referredBy: 'Beta', partner: 'Alpha' } as any) }));
+      expect(created[0].dto.verticalAttributes.intakeReferredBy).toBe('Beta');
+    });
+
+    it('core no longer writes the old `intakePartner` key, and the submission row has no `partner` column value', async () => {
+      const { service, created, submissions } = harness();
+      await capture(service, input({ dto: body({ partner: 'Alpha' }) }));
+      expect('intakePartner' in created[0].dto.verticalAttributes).toBe(false);
+      expect('partner' in submissions[0]).toBe(false);
+    });
+
+    it('the deprecated field and the new one validate; the new one has the same 120 limit', async () => {
+      const { validate } = jest.requireActual('class-validator');
+      const { plainToInstance } = jest.requireActual('class-transformer');
+      const ok = plainToInstance(CaptureLeadDto, { firstName: 'L', email: 'l@x.test', referrer: 'https://a.test/', referredBy: 'A', partner: 'B' });
+      expect(await validate(ok)).toEqual([]);
+      const long = plainToInstance(CaptureLeadDto, { firstName: 'L', email: 'l@x.test', referredBy: 'x'.repeat(121) });
+      expect((await validate(long)).map((e: any) => e.property)).toEqual(['referredBy']);
     });
   });
 
@@ -333,6 +382,20 @@ describe('LeadIntakeService — public website capture (FR-3.3)', () => {
     });
   });
 
+  describe('minting a key: defaultReferredBy, with defaultPartner as a deprecated alias (ADR 0028 D8)', () => {
+    it('stores defaultReferredBy; the old defaultPartner lands there; the new name wins when both are sent', async () => {
+      const saved: any[] = [];
+      const { service, keyRow } = harness();
+      void keyRow;
+      (service as any).keyRepo.save = async (row: any) => (saved.push(row), row);
+      await service.mint(TENANT, 'staff-1', { name: 'a', defaultReferredBy: 'Alpha' } as any);
+      await service.mint(TENANT, 'staff-1', { name: 'b', defaultPartner: 'Alpha' } as any);
+      await service.mint(TENANT, 'staff-1', { name: 'c', defaultReferredBy: 'Beta', defaultPartner: 'Alpha' } as any);
+      expect(saved.map((r) => r.defaultReferredBy)).toEqual(['Alpha', 'Alpha', 'Beta']);
+      expect(saved.every((r) => !('defaultPartner' in r))).toBe(true);
+    });
+  });
+
   describe('minting a key', () => {
     it('returns the token once and stores only its digest', async () => {
       const { service, keyRow } = harness();
@@ -394,5 +457,71 @@ describe('CrmModule wiring', () => {
     expect(providers).toContain(LeadIntakeService);
     expect(providers).toContain(ProfileSectionService);
     expect(providers).toContain(CaseAgingService);
+  });
+});
+
+/**
+ * ADR 0028 §6 M4, built as EXPAND (Release C), not the ADR's in-place rename:
+ * staging deploys on push and migrations run by hand, so the code and the
+ * migration must work in either order. This release's code reads and writes
+ * the existing columns; M4 only adds the new ones, backfills them and keeps
+ * both in step with a trigger. A later release moves the code to the new
+ * columns; a third drops the old ones.
+ */
+describe('M4 ExpandLeadIntakeReferredBy (order-independent)', () => {
+  const load = () => jest.requireActual('../../migrations/1757700000000-ExpandLeadIntakeReferredBy');
+  const run = async (dir: 'up' | 'down') => {
+    const { ExpandLeadIntakeReferredBy1757700000000: M } = load();
+    const sql: string[] = [];
+    await new M()[dir]({ query: async (q: string) => (sql.push(q), []) } as any);
+    return sql.join('\n');
+  };
+
+  it('up() only adds: new columns IF NOT EXISTS, a backfill, and a sync trigger per table; nothing renamed or dropped', async () => {
+    const sql = await run('up');
+    expect(sql).toMatch(/ALTER TABLE "lead_intake_keys" ADD COLUMN IF NOT EXISTS "defaultReferredBy" character varying\(120\)/);
+    expect(sql).toMatch(/ALTER TABLE "lead_intake_submissions" ADD COLUMN IF NOT EXISTS "referredBy" character varying\(120\)/);
+    expect(sql).toMatch(/UPDATE "lead_intake_keys" SET "defaultReferredBy" = "defaultPartner"/);
+    expect(sql).toMatch(/UPDATE "lead_intake_submissions" SET "referredBy" = "partner"/);
+    expect(sql).toMatch(/CREATE TRIGGER "trg_lead_intake_keys_referred_by"/);
+    expect(sql).toMatch(/CREATE TRIGGER "trg_lead_intake_submissions_referred_by"/);
+    expect(sql).not.toMatch(/RENAME|DROP COLUMN|DELETE FROM|TRUNCATE/i);
+  });
+
+  it('down() drops only what up() added: triggers, functions and the two new columns; the old columns keep every value', async () => {
+    const sql = await run('down');
+    expect(sql).toMatch(/DROP TRIGGER IF EXISTS "trg_lead_intake_keys_referred_by"/);
+    expect(sql).toMatch(/DROP COLUMN IF EXISTS "defaultReferredBy"/);
+    expect(sql).toMatch(/DROP COLUMN IF EXISTS "referredBy"/);
+    expect(sql).not.toMatch(/DROP COLUMN IF EXISTS "(defaultPartner|partner)"/);
+    expect(sql).not.toMatch(/RENAME/i);
+  });
+
+  it('registered in ALL_MIGRATIONS and replayed by the empty-database bootstrap (synchronize does not create its columns)', () => {
+    const { ALL_MIGRATIONS } = jest.requireActual('../../config/migrations');
+    const { ExpandLeadIntakeReferredBy1757700000000: M } = load();
+    expect(ALL_MIGRATIONS).toContain(M);
+    const fs = jest.requireActual('fs');
+    const src = fs.readFileSync(require.resolve('../../jobs/migrate.service'), 'utf8');
+    expect(src).toMatch(/new ExpandLeadIntakeReferredBy1757700000000\(\)/);
+  });
+
+  it("this release's entities read and write the columns that exist before AND after M4", () => {
+    const { getMetadataArgsStorage } = jest.requireActual('typeorm');
+    const { LeadIntakeKey } = jest.requireActual('./entities/lead-intake-key.entity');
+    const { LeadIntakeSubmission } = jest.requireActual('./entities/lead-intake-submission.entity');
+    const col = (t: Function, prop: string) =>
+      getMetadataArgsStorage().columns.find((c: any) => c.target === t && c.propertyName === prop);
+    expect(col(LeadIntakeKey, 'defaultReferredBy')?.options.name).toBe('defaultPartner');
+    expect(col(LeadIntakeSubmission, 'referredBy')?.options.name).toBe('partner');
+  });
+
+  it('GRC unaffected: no GRC pack declares any intake attribute, so nothing GRC renders changes', () => {
+    const fs = jest.requireActual('fs');
+    const path = jest.requireActual('path');
+    const dir = path.join(__dirname, '../../../packages/config-packs');
+    const grc = ['verticals/grc.json', 'countries/ae-grc.json', 'countries/sa-grc.json', 'countries/qa-grc.json', 'countries/bh-grc.json']
+      .map((f) => fs.readFileSync(path.join(dir, f), 'utf8'));
+    for (const text of grc) expect(text).not.toMatch(/"intake(Partner|ReferredBy|Referrer)"/);
   });
 });

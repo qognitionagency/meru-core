@@ -84,8 +84,13 @@ export class LeadIntakeSubmission {
   @Column({ type: 'varchar', length: 500, nullable: true })
   landingPage: string | null;
 
-  @Column({ type: 'varchar', length: 120, nullable: true })
-  partner: string | null;
+  /**
+   * Who referred the lead, a person or business (ADR 0028 D8). Stored, in this
+   * release, in the existing `"partner"` column; M4's trigger mirrors it into
+   * `"referredBy"`. A later release reads the new one.
+   */
+  @Column({ name: 'partner', type: 'varchar', length: 120, nullable: true })
+  referredBy: string | null;
 
   /**
    * Everything the form sent that is not a column: the free-text message, the

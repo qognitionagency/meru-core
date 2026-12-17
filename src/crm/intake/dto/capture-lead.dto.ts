@@ -101,8 +101,21 @@ export class CaptureLeadDto {
 
   @ApiPropertyOptional({
     description:
-      'Referring partner. Ignored if the capture key pins one — a partner ' +
-      'posting through their own key cannot attribute the lead elsewhere.',
+      'Who referred this lead: a person or business (not a URL; that is ' +
+      '`referrer`). Ignored if the capture key pins one — a referrer posting ' +
+      'through their own key cannot attribute the lead elsewhere.',
+    example: 'alpha-education-agents',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  referredBy?: string;
+
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'Deprecated alias of `referredBy` (ADR 0028 D8), still accepted so ' +
+      'existing forms keep working. `referredBy` wins when both are sent.',
     example: 'alpha-education-agents',
   })
   @IsOptional()

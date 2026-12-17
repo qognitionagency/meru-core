@@ -30,8 +30,19 @@ export class CreateIntakeKeyDto {
   defaultChannel?: string;
 
   @ApiPropertyOptional({
-    description: 'Pin the referring partner for every lead from this key.',
+    description: 'Pin who referred every lead from this key (a person or business).',
     example: 'alpha-education-agents',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  defaultReferredBy?: string;
+
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'Deprecated alias of `defaultReferredBy` (ADR 0028 D8). ' +
+      '`defaultReferredBy` wins when both are sent.',
   })
   @IsOptional()
   @IsString()

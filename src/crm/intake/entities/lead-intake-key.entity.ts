@@ -54,9 +54,9 @@ export class LeadIntakeKey {
 
   /**
    * Attribution this key PINS (FR-3.8). When set, the value on the key wins
-   * over anything in the request body — a partner posting through their own
-   * key cannot attribute the lead to a different partner, and a website key
-   * cannot claim to be a referral.
+   * over anything in the request body — a referrer posting through their own
+   * key cannot attribute the lead to someone else, and a website key cannot
+   * claim to be a referral.
    *
    * Null means "this key pins nothing"; the body's value is then used, and if
    * the body has none the field stays null. Neither layer ever invents one.
@@ -64,8 +64,14 @@ export class LeadIntakeKey {
   @Column({ type: 'varchar', length: 60, nullable: true })
   defaultChannel: string | null;
 
-  @Column({ type: 'varchar', length: 120, nullable: true })
-  defaultPartner: string | null;
+  /**
+   * Who referred every lead from this key (ADR 0028 D8: "partner" now names a
+   * tier of the platform). Stored, in this release, in the existing
+   * `"defaultPartner"` column, which exists before and after M4; M4's trigger
+   * mirrors it into `"defaultReferredBy"`. A later release reads the new one.
+   */
+  @Column({ name: 'defaultPartner', type: 'varchar', length: 120, nullable: true })
+  defaultReferredBy: string | null;
 
   /**
    * Durable, per-key fixed-window rate limit — the spam control FR-3.3 asks

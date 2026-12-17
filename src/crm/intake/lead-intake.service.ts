@@ -115,7 +115,8 @@ export class LeadIntakeService {
         tokenHash: LeadIntakeService.digest(token),
         tokenPrefix: token.slice(0, 12),
         defaultChannel: dto.defaultChannel ?? null,
-        defaultPartner: dto.defaultPartner ?? null,
+        // `defaultPartner` is the deprecated alias (ADR 0028 D8).
+        defaultReferredBy: dto.defaultReferredBy ?? dto.defaultPartner ?? null,
         maxPerHour: dto.maxPerHour ?? 60,
         active: true,
         createdBy: actorId,
@@ -244,7 +245,8 @@ export class LeadIntakeService {
 
     // Attribution: what the key pins beats what the body claims.
     const channel = key.defaultChannel ?? dto.channel ?? null;
-    const partner = key.defaultPartner ?? dto.partner ?? null;
+    // `partner` is the deprecated alias of `referredBy` (ADR 0028 D8).
+    const referredBy = key.defaultReferredBy ?? dto.referredBy ?? dto.partner ?? null;
     const email = dto.email.trim().toLowerCase();
 
     // `CrmService.createEntity` refuses a duplicate email tenant-wide, so a
@@ -261,7 +263,7 @@ export class LeadIntakeService {
     if (existing) {
       await this.record(submissionId, key, dto, input, 'duplicate', {
         channel,
-        partner,
+        referredBy,
         matchedEntityId: existing.id,
       });
       return { received: true, submissionId };
@@ -284,7 +286,7 @@ export class LeadIntakeService {
           submissionId,
           key,
           dto,
-          { channel, partner, fields },
+          { channel, referredBy, fields },
         ),
       });
     } catch (err) {
@@ -301,7 +303,7 @@ export class LeadIntakeService {
         .getOne();
       await this.record(submissionId, key, dto, input, 'duplicate', {
         channel,
-        partner,
+        referredBy,
         matchedEntityId: matched?.id ?? null,
       });
       return { received: true, submissionId };
@@ -309,7 +311,7 @@ export class LeadIntakeService {
 
     await this.record(submissionId, key, dto, input, 'accepted', {
       channel,
-      partner,
+      referredBy,
       leadId: lead.id,
     });
 
@@ -384,7 +386,7 @@ export class LeadIntakeService {
     status: LeadIntakeSubmissionStatus,
     outcome: {
       channel?: string | null;
-      partner?: string | null;
+      referredBy?: string | null;
       leadId?: string | null;
       matchedEntityId?: string | null;
     },
@@ -420,7 +422,7 @@ export class LeadIntakeService {
         campaign: dto.campaign ?? null,
         referrer: dto.referrer ?? null,
         landingPage: dto.landingPage ?? null,
-        partner: outcome.partner ?? null,
+        referredBy: outcome.referredBy ?? null,
         payload: body as Record<string, unknown>,
         sourceIp: input.sourceIp,
         userAgent: input.userAgent?.slice(0, 500) ?? null,
@@ -449,7 +451,7 @@ export class LeadIntakeService {
     dto: CaptureLeadDto,
     resolved: {
       channel: string | null;
-      partner: string | null;
+      referredBy: string | null;
       fields: Record<string, string> | null;
     },
   ): Record<string, unknown> {
@@ -467,7 +469,8 @@ export class LeadIntakeService {
     put('intakeCampaign', dto.campaign);
     put('intakeReferrer', dto.referrer);
     put('intakeLandingPage', dto.landingPage);
-    put('intakePartner', resolved.partner);
+    // Was `intakePartner` (ADR 0028 D8). Records written before keep that key.
+    put('intakeReferredBy', resolved.referredBy);
     put('intakeMessage', dto.message);
     // Consent is written only when the form actually asked. `false` is a real
     // answer and must survive, so it is tested against undefined, not truth.

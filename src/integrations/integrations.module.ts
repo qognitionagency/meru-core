@@ -26,6 +26,7 @@ import { AdapterAccessService } from './services/adapter-access.service';
 import { UniversalEntity } from '../crm/entities/universal-entity.entity';
 import { VerticalPackModule } from '../tenant/vertical-pack.module';
 import { AiModule } from '../ai/ai.module';
+import { AuditModule } from '../audit/audit.module';
 
 // INT module per CLAUDE.md §2 row 14.
 // Government API adapters — each adapter implements GovernmentAdapter interface.
@@ -59,6 +60,9 @@ import { AiModule } from '../ai/ai.module';
     // cycle guarded on only one side still resolves to an undefined provider at
     // runtime rather than failing the build.
     forwardRef(() => AiModule),
+    // AdapterAccessService audits every regulator call (Anton, 2026-12-17).
+    // AuditModule imports only TypeORM and VerticalPackModule: no cycle.
+    AuditModule,
   ],
   controllers: [
     IntegrationsController,

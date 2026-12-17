@@ -50,6 +50,7 @@ import { UkHomeOfficeAdapter } from './adapters/uk-home-office.adapter';
 import { NzImmigrationAdapter } from './adapters/nz-immigration.adapter';
 import { Roles } from '../iam/decorators/roles.decorator';
 import { PlatformRole } from '../iam/enums/platform-role.enum';
+import { CountryPackGuard, CountryPackRecordType } from '../tenant/guards/country-pack.guard';
 
 @ApiTags('integrations')
 @Controller('integrations')
@@ -169,6 +170,9 @@ export class IntegrationsController {
   // could have created entities attributed to anyone in the tenant, a whole
   // spreadsheet at a time.
   @Roles(PlatformRole.PLATFORM_ADMIN, PlatformRole.FIRM_ADMIN)
+  // ADR 0037 D3 (Anton, 2026-12-17): a commit writes records; a dry run does not.
+  @UseGuards(CountryPackGuard)
+  @CountryPackRecordType('importCommit')
   @ApiOperation({
     summary: 'Plan an import — and only write if asked',
     description:
@@ -378,6 +382,7 @@ export class IntegrationsController {
   // ── AU HomeAffairs ────────────────────────────────────────────────────────
 
   @Get('au/visa-status/:visaNumber')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AU — Check visa status via DHA' })
   @ApiQuery({ name: 'passportNumber', required: true })
   async auVisaStatus(
@@ -394,6 +399,7 @@ export class IntegrationsController {
   }
 
   @Get('au/application-status/:applicationId')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AU — Check application status via DHA' })
   async auApplicationStatus(
     @Request() req: AuthenticatedRequest,
@@ -405,6 +411,7 @@ export class IntegrationsController {
   }
 
   @Get('au/sponsor-validation')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AU — Validate employer sponsor licence via DHA' })
   @ApiQuery({ name: 'abn', required: true })
   async auSponsorValidation(
@@ -417,6 +424,7 @@ export class IntegrationsController {
   }
 
   @Post('au/vevo-check')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AU — VEVO visa entitlement check' })
   async auVevoCheck(
     @Request() req: AuthenticatedRequest,
@@ -433,6 +441,7 @@ export class IntegrationsController {
   // ── UAE Central Bank ──────────────────────────────────────────────────────
 
   @Post('ae/screening')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AE — Sanctions screening via CBUAE' })
   async aeScreening(
     @Request() req: AuthenticatedRequest,
@@ -481,7 +490,7 @@ export class IntegrationsController {
     @Query('category') category?: string,
     @Query('since') since?: string,
   ) {
-    await this.adapterAccess.require(req, 'uae-central-bank');
+    await this.adapterAccess.require(req, 'uae-central-bank', { feed: true });
     const result = await this.cbuaeAdapter.getRegulatoryUpdates({
       category,
       since,
@@ -490,6 +499,7 @@ export class IntegrationsController {
   }
 
   @Get('ae/verify-entity/:licenseNumber')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'AE — Verify trade license via CBUAE' })
   async aeVerifyEntity(
     @Request() req: AuthenticatedRequest,
@@ -503,6 +513,7 @@ export class IntegrationsController {
   // ── Saudi SAMA ────────────────────────────────────────────────────────────
 
   @Post('sa/screening')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'SA — Sanctions screening via SAMA' })
   async saScreening(
     @Request() req: AuthenticatedRequest,
@@ -547,7 +558,7 @@ export class IntegrationsController {
     @Query('category') category?: string,
     @Query('since') since?: string,
   ) {
-    await this.adapterAccess.require(req, 'sa-sama');
+    await this.adapterAccess.require(req, 'sa-sama', { feed: true });
     const result = await this.samaAdapter.getRegulatoryUpdates({
       category,
       since,
@@ -556,6 +567,7 @@ export class IntegrationsController {
   }
 
   @Get('sa/verify-entity/:crn')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'SA — Verify commercial registration via SAMA' })
   async saVerifyEntity(
     @Request() req: AuthenticatedRequest,
@@ -569,6 +581,7 @@ export class IntegrationsController {
   // ── Qatar QCB ─────────────────────────────────────────────────────────────
 
   @Post('qa/screening')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'QA — Sanctions screening via QCB' })
   async qaScreening(
     @Request() req: AuthenticatedRequest,
@@ -613,7 +626,7 @@ export class IntegrationsController {
     @Query('category') category?: string,
     @Query('since') since?: string,
   ) {
-    await this.adapterAccess.require(req, 'qa-central-bank');
+    await this.adapterAccess.require(req, 'qa-central-bank', { feed: true });
     const result = await this.qcbAdapter.getRegulatoryUpdates({
       category,
       since,
@@ -622,6 +635,7 @@ export class IntegrationsController {
   }
 
   @Get('qa/verify-entity/:crn')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'QA — Verify commercial registration via QCB' })
   async qaVerifyEntity(
     @Request() req: AuthenticatedRequest,
@@ -635,6 +649,7 @@ export class IntegrationsController {
   // ── Bahrain CBB ───────────────────────────────────────────────────────────
 
   @Post('bh/screening')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'BH — Sanctions screening via CBB' })
   async bhScreening(
     @Request() req: AuthenticatedRequest,
@@ -679,7 +694,7 @@ export class IntegrationsController {
     @Query('category') category?: string,
     @Query('since') since?: string,
   ) {
-    await this.adapterAccess.require(req, 'bh-central-bank');
+    await this.adapterAccess.require(req, 'bh-central-bank', { feed: true });
     const result = await this.cbbAdapter.getRegulatoryUpdates({
       category,
       since,
@@ -688,6 +703,7 @@ export class IntegrationsController {
   }
 
   @Get('bh/verify-entity/:crn')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'BH — Verify commercial registration via CBB' })
   async bhVerifyEntity(
     @Request() req: AuthenticatedRequest,
@@ -701,6 +717,7 @@ export class IntegrationsController {
   // ── Canada IRCC ───────────────────────────────────────────────────────────
 
   @Get('ca/visa-status/:documentNumber')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'CA — Check visa status via IRCC' })
   @ApiQuery({ name: 'passportNumber', required: true })
   async caVisaStatus(
@@ -717,6 +734,7 @@ export class IntegrationsController {
   }
 
   @Get('ca/application-status/:applicationId')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'CA — Check application status via IRCC' })
   async caApplicationStatus(
     @Request() req: AuthenticatedRequest,
@@ -728,6 +746,7 @@ export class IntegrationsController {
   }
 
   @Get('ca/employer-validation')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'CA — Validate employer via IRCC' })
   @ApiQuery({ name: 'businessNumber', required: true })
   async caEmployerValidation(
@@ -742,6 +761,7 @@ export class IntegrationsController {
   // ── UK Home Office / UKVI ─────────────────────────────────────────────────
 
   @Get('uk/visa-status/:visaReference')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'UK — Check visa status via UKVI' })
   @ApiQuery({ name: 'passportNumber', required: true })
   async ukVisaStatus(
@@ -758,6 +778,7 @@ export class IntegrationsController {
   }
 
   @Get('uk/application-status/:applicationId')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'UK — Check application status via UKVI' })
   async ukApplicationStatus(
     @Request() req: AuthenticatedRequest,
@@ -769,6 +790,7 @@ export class IntegrationsController {
   }
 
   @Get('uk/sponsor-validation/:licenceNumber')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'UK — Validate sponsor licence via UKVI' })
   async ukSponsorValidation(
     @Request() req: AuthenticatedRequest,
@@ -780,6 +802,7 @@ export class IntegrationsController {
   }
 
   @Post('uk/right-to-work')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'UK — Right to Work check via UKVI' })
   async ukRightToWork(
     @Request() req: AuthenticatedRequest,
@@ -796,6 +819,7 @@ export class IntegrationsController {
   // ── New Zealand INZ ───────────────────────────────────────────────────────
 
   @Get('nz/visa-status/:visaNumber')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'NZ — Check visa status via INZ' })
   @ApiQuery({ name: 'passportNumber', required: true })
   async nzVisaStatus(
@@ -812,6 +836,7 @@ export class IntegrationsController {
   }
 
   @Get('nz/application-status/:applicationId')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'NZ — Check application status via INZ' })
   async nzApplicationStatus(
     @Request() req: AuthenticatedRequest,
@@ -823,6 +848,7 @@ export class IntegrationsController {
   }
 
   @Get('nz/employer-validation')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'NZ — Validate employer via INZ' })
   @ApiQuery({ name: 'nzbn', required: true })
   async nzEmployerValidation(
@@ -835,6 +861,7 @@ export class IntegrationsController {
   }
 
   @Post('nz/visa-view')
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'NZ — VisaView entitlement check via INZ' })
   async nzVisaView(
     @Request() req: AuthenticatedRequest,

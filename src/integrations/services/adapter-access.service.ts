@@ -1,4 +1,12 @@
-import { HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TenantConnector } from '../entities/tenant-connector.entity';
@@ -7,6 +15,9 @@ import { VERTICAL_ADAPTERS } from './connectors.service';
 import { MeruErrorCode } from '../../common/types';
 import type { AuthenticatedRequest } from '../../common/types';
 import type { GovernmentAdapter } from '../interfaces/government-adapter.interface';
+import { AuditService } from '../../audit/audit.service';
+import { AuditAction, AuditSeverity } from '../../audit/entities/audit-log.entity';
+import { isTenantStaff } from '../../common/access';
 
 /**
  * The single decision point for "may this tenant call this regulator
@@ -51,18 +62,33 @@ export class AdapterAccessService {
     @InjectRepository(TenantConnector)
     private readonly connectorRepo: Repository<TenantConnector>,
     private readonly integrationsService: IntegrationsService,
+    private readonly audit: AuditService,
   ) {}
 
+  /**
+   * `feed: true` marks a route that sends no subject to the regulator (a
+   * circulars feed): any authenticated reader of the tenant may call it.
+   * Every other call is staff and above.
+   */
   async require(
     req: AuthenticatedRequest,
     adapterId: string,
+    opts: { feed?: boolean } = {},
   ): Promise<GovernmentAdapter> {
     const vertical = req.tenantVertical ?? null;
     const tenantId = req.user?.tenantId;
 
+    // Step 0 — role (Anton, staging review 2026-12-17). The routes now carry
+    // `@Roles`, and this is the second wall: a regulator route that forgets
+    // its decorator still refuses a client here, with the guard's own 403.
+    // A regulator lookup sends a person's identifiers to a government system
+    // on the firm's credentials; that is staff work.
+    if (!opts.feed && !isTenantStaff(req.user?.roles ?? [])) {
+      throw new ForbiddenException('Insufficient Role Privileges');
+    }
+
     // Step 1 — vertical gate, unconditional. A platform-scoped caller (no
-    // tenant on the token, hence no vertical) has nothing to check against;
-    // the role guard upstream is their gate, same as PolicyGuard's own rule.
+    // tenant on the token, hence no vertical) has nothing to check against.
     if (vertical) {
       const allowed = VERTICAL_ADAPTERS[vertical] ?? [];
       if (!allowed.includes(adapterId)) {
@@ -94,6 +120,34 @@ export class AdapterAccessService {
           },
           HttpStatus.CONFLICT,
         );
+      }
+    }
+
+    // Step 3 — record the call, before it is made: who, which adapter, which
+    // route. The route PATTERN only (never `req.url`, whose path and query
+    // carry visa, passport and document numbers), and never the regulator's
+    // answer. No row, no call: a lookup of a person that cannot be recorded
+    // does not happen (the `runAsGod` discipline).
+    if (tenantId) {
+      const route = `${req.method ?? ''} ${(req as { route?: { path?: string } }).route?.path ?? ''}`.trim();
+      try {
+        await this.audit.logEvent({
+          tenantId,
+          userId: req.user.id,
+          userEmail: req.user.email,
+          action: AuditAction.READ,
+          severity: AuditSeverity.INFO,
+          entityType: 'regulator_adapter',
+          entityId: adapterId,
+          description: `Regulator adapter '${adapterId}' called: ${route}`,
+          context: { event: 'regulator.call', adapterId, route, feed: opts.feed === true },
+        });
+      } catch (err) {
+        this.logger.error(
+          `Regulator call could not be audited (tenant ${tenantId}, ${adapterId}); refused: ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+        throw new ServiceUnavailableException('Audit log unavailable — regulator call refused');
       }
     }
 

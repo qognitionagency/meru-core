@@ -6,6 +6,8 @@ import {
   Post,
   Query,
   Request,
+  ServiceUnavailableException,
+  Logger,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
@@ -37,6 +39,10 @@ import {
   ScoreRequestDto,
 } from './dto/engine-requests.dto';
 import type { AuthenticatedRequest } from '../../common/types';
+import { Roles } from '../../iam/decorators/roles.decorator';
+import { PlatformRole } from '../../iam/enums/platform-role.enum';
+import { AuditService } from '../../audit/audit.service';
+import { AuditAction, AuditSeverity } from '../../audit/entities/audit-log.entity';
 
 /**
  * The four specialist engines, exposed once for every vertical.
@@ -72,6 +78,8 @@ import type { AuthenticatedRequest } from '../../common/types';
 @UseInterceptors(CitationEnforcementInterceptor)
 @ApiBearerAuth('JWT-auth')
 export class EnginesController {
+  private readonly logger = new Logger(EnginesController.name);
+
   constructor(
     private readonly screening: ScreeningEngine,
     private readonly docIntel: DocIntelEngine,
@@ -80,11 +88,15 @@ export class EnginesController {
     private readonly watchlist: WatchlistIngestService,
     private readonly rescreening: RescreeningService,
     private readonly scoring: ScoringEngine,
+    private readonly audit: AuditService,
   ) {}
 
   // ── Screening ─────────────────────────────────────────────────────────────
 
   @Post('screening')
+  // Staff and above (Anton, staging review 2026-12-17): these had no role
+  // decision, so a client token reached them.
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({
     summary: 'Screen a name against sanctions / PEP / adverse-media lists',
     description:
@@ -115,6 +127,32 @@ export class EnginesController {
       // not their input.
       tenantId: req.user.tenantId,
     };
+
+    // Recorded before it runs: who screened, and which record when the
+    // request names one. Never the name screened or the hits, which are
+    // personal data and a designation respectively. No row, no screening.
+    // Tenant scope: the row's tenant is the caller's JWT tenant.
+    try {
+      await this.audit.logEvent({
+        tenantId: req.user.tenantId,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        action: AuditAction.READ,
+        severity: AuditSeverity.INFO,
+        entityType: 'screening',
+        entityId: dto.entityId ?? 'unlinked',
+        description: dto.entityId
+          ? `Screening run for record ${dto.entityId}`
+          : 'Screening run (no record named)',
+        context: { event: 'screening.run', engine: 'screening', recordId: dto.entityId ?? null },
+      });
+    } catch (err) {
+      this.logger.error(
+        `Screening could not be audited (tenant ${req.user.tenantId}); refused: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException('Audit log unavailable — screening refused');
+    }
 
     const result = await this.screening.screen(request, dto.threshold ?? 0.85);
 
@@ -161,6 +199,9 @@ export class EnginesController {
   // ── Document Intelligence ─────────────────────────────────────────────────
 
   @Post('doc-intel')
+  // Staff and above (Anton, staging review 2026-12-17): these had no role
+  // decision, so a client token reached them.
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({
     summary: 'Extract structured data and fraud signals from a document',
     description:
@@ -219,6 +260,9 @@ export class EnginesController {
   // ── Regulatory Radar ──────────────────────────────────────────────────────
 
   @Post('radar/scan')
+  // Staff and above (Anton, staging review 2026-12-17): these had no role
+  // decision, so a client token reached them.
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({
     summary: 'Run a regulatory-source scan now',
     description:
@@ -253,6 +297,9 @@ export class EnginesController {
   }
 
   @Post('scoring/:modelKey')
+  // Staff and above (Anton, staging review 2026-12-17): these had no role
+  // decision, so a client token reached them.
+  @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({
     summary: 'Score a record against a pack-defined model',
     description:

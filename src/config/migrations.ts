@@ -52,6 +52,7 @@ import { NullDocumentVersionEncryptionKeys1757400000000 } from '../migrations/17
 import { AddAuthAttempts1757500000000 } from '../migrations/1757500000000-AddAuthAttempts';
 import { AddTenantConfigPinUnique1757600000000 } from '../migrations/1757600000000-AddTenantConfigPinUnique';
 import { ExpandLeadIntakeReferredBy1757700000000 } from '../migrations/1757700000000-ExpandLeadIntakeReferredBy';
+import { AddFirmSetup1757800000000 } from '../migrations/1757800000000-AddFirmSetup';
 
 /**
  * Every migration, bundled. The Vercel serverless bundle cannot glob the
@@ -160,4 +161,8 @@ export const ALL_MIGRATIONS = [
   // same change as the migration file. NOT YET APPLIED anywhere.
   AddTenantConfigPinUnique1757600000000,
   ExpandLeadIntakeReferredBy1757700000000,
+  // ADR 0035 M6: the firm setup wizard's four tables, decoupled from ADR 0028.
+  // Registered in the same change as the migration file and ALL_ENTITIES.
+  // NOT YET APPLIED anywhere.
+  AddFirmSetup1757800000000,
 ];

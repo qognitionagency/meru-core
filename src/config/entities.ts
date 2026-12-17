@@ -52,6 +52,10 @@ import { EntityRelation } from '../crm/entities/entity-relation.entity';
 import { TenantRecordCounter } from '../crm/entities/tenant-record-counter.entity';
 import { LeadIntakeKey } from '../crm/intake/entities/lead-intake-key.entity';
 import { LeadIntakeSubmission } from '../crm/intake/entities/lead-intake-submission.entity';
+import { TenantProfile } from '../tenant/entities/tenant-profile.entity';
+import { TenantOnboarding } from '../tenant/entities/tenant-onboarding.entity';
+import { TenantBankAccount } from '../tenant/entities/tenant-bank-account.entity';
+import { ImportRun } from '../integrations/entities/import-run.entity';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 import {
   Notification,
@@ -110,6 +114,11 @@ export const ALL_ENTITIES = [
   // nowhere else.
   LeadIntakeKey,
   LeadIntakeSubmission,
+  // ADR 0035 M6 (migration 1757800000000): the firm setup wizard.
+  TenantProfile,
+  TenantOnboarding,
+  TenantBankAccount,
+  ImportRun,
   // Integrations
   IntegrationAdapter,
   VesselPosition,

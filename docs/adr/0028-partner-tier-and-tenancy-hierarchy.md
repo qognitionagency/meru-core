@@ -1416,7 +1416,7 @@ firm, which is today's behaviour; Release A adds the `kind = 'firm'` filter to `
 in the same change as M1, so the house partner is never listed as `missing`.
 
 **D13.9 — M1's name and its precondition SQL.** `1757600000000` is `AddTenantConfigPinUnique` (ADR 0037 M-0037a,
-on disk). §6's fixed timestamps are withdrawn: each migration takes the next free timestamp above the newest file in
+on disk); `1757700000000` is M4 and `1757800000000` is ADR 0035's `AddFirmSetup` (2026-12-18). §6's fixed timestamps are withdrawn: each migration takes the next free timestamp above the newest file in
 `src/migrations/` when its release is built, in ship order (C, A, A2, B0, B1, B2). M1 is
 `<timestamp>-AddTenantKindAndPartner`. Its C25 precondition, run first inside `up()`'s transaction (`users.roles` is
 a TypeORM `simple-array`, comma-separated text):
@@ -2087,7 +2087,9 @@ writer, mirror); D6 (`POST /platform/partners`, the countries route, `POST /tena
 §6A rows 3–5; §7 rows 4, 13, 88 and new rows 92–101; Q20; Q21.
 
 **Withdrawn:** `MER-AUTH-0020` (replaced by the existing `MER-AUTH-0004`); per-firm `app` hosts; the fixed
-timestamps `1757600000000`–`1757800000000`.
+timestamps `1757600000000`–`1757800000000`, all now taken on disk: `1757600000000-AddTenantConfigPinUnique` (ADR 0037),
+`1757700000000-ExpandLeadIntakeReferredBy` (M4, A6), `1757800000000-AddFirmSetup` (ADR 0035 M6). **M1, M2 and M3
+take the next free timestamps above the newest file when built (first free today: above `1757800000000`).**
 
 **Not changed:** W1–W7, C1–C33, D2, D8, D9, D11's gates, the rule that a partner never receives a firm credential.
 
@@ -2096,5 +2098,5 @@ timestamps `1757600000000`–`1757800000000`.
 | Change | Why | Where |
 |---|---|---|
 | M4's in-place column rename is **rejected**; Luke's expand `1757700000000-ExpandLeadIntakeReferredBy` is adopted as Release C1, with C2 (switch) and C3 (contract) specified with their own preconditions and rollbacks | `staging` deploys on push, the older production backend on a push to `main`, migrations by hand: a rename breaks lead intake whichever lands first (the 2026-09-07 failure) | D8, D8a (new), D11 C, §6 M4 and the contract migration, rollback window, §6A rows 2–2c, §7 rows 91 and 102–104 |
-| M1 now takes a timestamp above `1757700000000` | taken by M4 | D13.9 already says "next free at build time" |
+| M1 now takes a timestamp above `1757800000000` | `1757700000000` is M4; `1757800000000` is ADR 0035's M6 (`AddFirmSetup`, which keeps it) | D13.9 already says "next free at build time" |
 

@@ -99,7 +99,54 @@ default.
   - G2's `createFirm` writes the firm and its pin in one transaction.
   - The partner sees the intersection as its picker (`GET /partner/countries`, `partner_superadmin` and
     `partner_admin`).
-- Signup invites (`POST /tenants/invitations`) gain `allowedCountry`, like `allowedVertical` today.
+- Signup invites (`POST /tenants/invitations`) gain `allowedCountry`, like `allowedVertical` today. Specified below
+  (2026-12-18).
+
+**Signup invitations: the country pin and a preview the invited firm can read (2026-12-18).** The direct-signup
+form (operator-minted invite, `POST /tenants/signup`) cannot learn what its invitation pins today: no route reads an
+invitation before signup, and none lists a vertical's countries.
+
+*The pins.* `tenant_signup_invites` gains two nullable columns in one additive migration (next free timestamp above
+`1757800000000`): **`allowedCountry` `varchar(2)`** and **`firmName` `varchar(120)`**. `MintTenantSignupInviteDto`
+gains both, optional:
+- `allowedCountry` (two upper-case letters) requires `allowedVertical`, and must name an active overlay of that
+  vertical when minted. Otherwise 400 `MER-VAL-0006`, listing the countries that have one. From ADR 0028 B2 it must
+  also be in the invite's partner's `allowedCountries`, else 403 `MER-TENANT-0017`.
+- `firmName` pins the firm's display name.
+- At redemption (`signup`, beside the existing `allowedVertical`/`allowedPlan` comparison,
+  `tenant-provisioning.service.ts:344-364`): a body `country` or `name` that disagrees with a pin is refused with
+  the existing **`MER-TENANT-0009`** (one code for every invite refusal, by design). An absent body value takes the
+  pin. D1's overlay check then runs as for any signup.
+- Rollback: the migration's `down()` drops both columns. Unused invites then lose their pins and accept any country
+  or name. So before rolling back, revoke unused invites that carry either pin, or accept that.
+
+*The preview.* **`POST /tenants/invitations/preview`**, `@Public`.
+- Body `{ "token": "<the invite token>" }`. The token goes in the body, never the query string, so it stays out of
+  access logs and `Referer`.
+- Looked up by the token's SHA-256 digest, as signup does. Read-only: it never marks the invite used and writes no
+  audit row (a log line with the outcome only, never the token or email).
+- 200 body, and nothing else:
+
+```jsonc
+{ "vertical": "immigration" | null,           // the pin, else null
+  "country": "AU" | null,                      // the pin, else null
+  "countries": [ { "country": "AU", "name": "<the overlay pack's name>" } ],
+      // when country is pinned: just that one. When only the vertical is pinned: that vertical's active overlays.
+      // When neither is pinned: every vertical's active overlays, each entry carrying "vertical" too.
+  "firmName": "Acme Migration" | null }        // the pin, else null
+```
+
+- Never returns the email, slug, plan, expiry, issuer or any id.
+- **Unknown, used, expired and malformed tokens get one identical answer:** 404 `MER-TENANT-0009`, the same body
+  signup gives. So the route is no oracle for which invites are live.
+- **Rate limit:** 10 requests per source IP per 15 minutes, then 429 `MER-RATE-0001`. Same keying (`req.ip` with
+  `TRUST_PROXY_HOPS`) and mechanism as the existing `express-rate-limit` setup in `src/main.ts:85-110`, scoped to
+  this path. Not per token: a guesser rotates tokens.
+- Tenant scope: none. It runs as a named `runAsSystem('preview signup invitation')` lookup of one row by digest, and
+  `config_packs` rows are not tenant data. **The fixed projection is the control.** A spec asserts the exact
+  response keys.
+- The form uses it to show the vertical and country as fixed when pinned, a picker of `countries` otherwise, and
+  the firm name prefilled. Signup still enforces every pin itself; the preview is for display only.
 
 **New error code (proposed):** `MER-TENANT-0016` `TENANT_COUNTRY_PACK_REQUIRED` (D3). 0010 to 0015 are claimed by ADRs
 0017, 0028 and 0035.

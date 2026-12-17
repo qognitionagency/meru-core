@@ -212,8 +212,12 @@ those is the firm's own statement.
   reports `not_started` for firms already complete; `completedAt` is not cleared, and the app shows "one new setup
   item" rather than re-opening the wizard.
 - **Compatibility (stacking rule).** `BrandingService.get().onboardingComplete` (`branding.service.ts:42`), which
-  GovX also reads, returns `completedAt IS NOT NULL OR settings.branding.onboardingComplete = true`. M6 sets
-  `completedAt` for every existing firm whose legacy flag is true, so no live firm is sent back into the wizard.
+  GovX also reads, returns `completedAt IS NOT NULL OR completedViaLegacyFlag OR settings.branding.onboardingComplete
+  = true`. *(A2, as built in M6 `1757800000000-AddFirmSetup`.)* M6 marks every existing firm whose legacy flag is true
+  with **`completedViaLegacyFlag = true` and `completedAt`, `completedBy` left `null`**: complete, with date and person
+  not recorded, because the old wizard recorded neither and the migration time would be an invented date.
+  `GET /tenant/onboarding` returns `completedAt: null, completedViaLegacyFlag: true` for such a firm, and the app
+  treats it as complete. No live firm is sent back into the wizard.
 
 ### D4 — S1 Firm profile: a new table, no vertical vocabulary, registrations by scheme code.
 
@@ -253,6 +257,93 @@ claims what is not recorded:
 
 Routes: `GET /tenant/profile` (any member: it is printed on documents they generate); `PUT /tenant/profile`
 (`firm_admin`), strict audit entry with before/after values (no secrets in this table).
+
+### D4a (A2) — How a firm's registration gets onto a document, and which documents may call themselves a tax invoice
+
+Read 2026-12-18 on Luke's local commits (`103854b`, `397c804`, `3defa1d`): `unprintedRequirements` in
+`src/documents/document-generation.service.ts` refuses, with 409 `MER-RES-0007`, a template that requires a
+`tenant.profile.registration.*` it does not print as a `{{placeholder}}` anywhere in the template (blocks, header,
+footer, file name). The AU overlay 2.15.0 requires `tenant.profile.registration.AU-ABN` and prints it nowhere, so
+**every Australian firm's tax invoice is refused today.** The overlay cannot add a block: `blocks` merge by
+identity, and a block's identity is its `type` (`identityOf` checks `key`, `type`, `id`, `code`), so an overlay
+`keyValue` block would merge into the base's first `keyValue` block rather than add one.
+
+**Ruling 1: the overlay prints the registration in the template's `header`.** `header` and `footer` are plain
+strings on the template object, which merges key by key with the overlay winning. No merge-algorithm change, no
+schema change, and Luke's check passes unchanged because the placeholder is in the template. The country words
+belong in the overlay, which is the country layer.
+
+The AU overlay's `tax_invoice` becomes:
+
+```jsonc
+{ "key": "tax_invoice",
+  "header": "{{tenant.profile.legalName}}  ·  ABN {{tenant.profile.registration.AU-ABN}}  ·  Tax invoice",
+  "requires": ["client.fullName", "paymentsTotal",
+               "tenant.profile.legalName", "tenant.profile.registration.AU-ABN"],
+  "requiresTrue": ["tenant.profile.gstRegistered"] }      // no "blocks" key at all
+```
+
+- **No `blocks` key in the overlay, never `"blocks": []` and never a block.** AU 2.15.0 already omits it; keep it
+  so. Measured 2026-12-18 against the compiled loader: `mergeArrays(base.blocks, [])` (`config-pack-loader.service.ts:567-600`)
+  runs its identity path, and keyed by `type` it maps every base block sharing a type to the **last** one of that
+  type. The base `tax_invoice` then prints its "Total" `keyValue` twice and loses the "Issued to / Email / Invoice
+  date / Matter reference" block. An overlay block `{type: "heading"}` collapses the same way. Owen's spec: the
+  resolved AU `tax_invoice.blocks` deep-equals the base's.
+- **Merge defect, for Luke as its own change:** `mergeArrays` must never collapse base elements that share an
+  identity. An empty overlay array returns the base unchanged. If an overlay element names an identity the base holds
+  more than once, the pack load fails ("ambiguous identity"). Ten packs' `blocks` arrays depend on this, `cost_agreement`
+  included.
+
+- The header repeats on every page, so the number is on every page.
+- `requires` restates the base's two entries because an array of strings has no identity and replaces the base's
+  array (workspace `CLAUDE.md` §6). `tenant.profile.legalName` is added because the header prints it.
+- The value prints as stored, the normalised digits from `registration-formats.ts`. Grouping it for display
+  ("12 345 678 901") would need a per-scheme display function in core and is not needed for correctness.
+- **Rejected:** an identity key on blocks, so overlays can add one. That changes the merge for every array of
+  blocks in ten packs, and a base block with no key would still collapse. It is worth doing only when overlays need
+  to add body content, not a line a header already carries. **Also rejected:** a core-composed
+  `registrationLine`. It needs a new context path and a change to the printed-placeholder check, and it saves the
+  overlay one string.
+
+**When the firm is registered for GST, the document prints:** the title "Tax invoice" (base heading and the
+overlay's header), the firm's legal name, and its ABN, then the base body as today. **No GST line and no GST
+amount are printed now.** Whether the firm's fees include GST, and how an amount must be shown, stays with counsel
+(Q4) `[NEEDS DATA]`. Until then the document states only facts the firm recorded. Whether to let firms issue it
+before counsel answers is an operator decision (Q11; recommended: yes, because nothing on it is false, and it is
+named in §4 as incomplete).
+
+**Ruling 2: no tax invoice without a declared and printed registration, in any country.**
+- The **base** `tax_invoice` gains `"requiresTrue": ["tenant.profile.gstRegistered"]`.
+- Core adds one rule to `unprintedRequirements`: a template whose `requiresTrue` names
+  `tenant.profile.gstRegistered` must also require **and** print at least one `tenant.profile.registration.*`.
+  Otherwise 409 `MER-RES-0007` with `details.reason: "no_registration_declared"`. This is a check at generation, not at
+  pack load, because the base pack is legitimately incomplete until an overlay declares its scheme.
+- So base, CA, UK and NZ firms get `MER-RES-0007` on `tax_invoice` until their overlay declares a scheme, adds it to
+  `firmSetup.registrationSchemes`, and prints it in its header, as AU does. Core knows `AU-ABN` and `AU-ACN` only
+  (`registration-formats.ts:39-40`). Each other country needs a format added in core and a scheme declared in its
+  overlay: `[NEEDS DATA: counsel per country on which number a tax invoice must show]`.
+- Whether CA, UK and NZ firms need a plain invoice that claims no tax status is an operator decision (Q12;
+  recommended: not now. No firm is pinned to those overlays `[UNVERIFIED: re-check the operator's country-pack list
+  before relying on this]`, and a neutral template is a two-line pack change when one is).
+- Loader check, added: a template that requires a `tenant.profile.registration.*` and prints it nowhere fails the
+  pack load. That is the case AU 2.15.0 is in today, and it is always an authoring error. The generation-time check
+  stays as the backstop.
+
+**Version bumps:** base `immigration` 2.16.0 → 2.17.0 (`requiresTrue` on `tax_invoice`). Every overlay is bumped as
+well, because an overlay row stores the resolved base and upgrades only on its own version
+(`config-pack-loader-overlay-upgrade.spec.ts`): AU 2.15.0 → 2.16.0 (the header and `requires` above), CA, UK and NZ
+2.10.0 → 2.11.0 (no content change). **Schema impact: none.** `requiresTrue`, `header` and `firmSetup` already exist
+(`397c804`).
+
+**Ruling 3: the two error codes are accepted as built.**
+- `MER-VAL-0007` `DOCUMENT_FIRM_FACTS_MISSING`, HTTP 400: a fact about the firm the firm has not given.
+  `details.facts[]` holds one entry per fact, each with a neutral `reason`: `registration_not_saved` (with `scheme`,
+  `label`), `firm_detail_not_saved` (with `field`), `gst_registration_not_answered`, `not_gst_registered` or
+  `firm_fact_not_confirmed`. The firm fixes these in setup, not on the record.
+- `MER-RES-0007` `DOCUMENT_TEMPLATE_NOT_PRINTED`, HTTP 409: an authoring fault in the pack, which the firm cannot
+  fix. `details` carries `templateKey`, `notPrinted[]` and, from Ruling 2, `reason`: `registration_not_printed` or
+  `no_registration_declared`.
+- Neither number is claimed by any ADR (grep of `docs/adr`, 2026-12-18).
 
 ### D5 — S2 Hosting acknowledgement: collected only when the disclosure is complete, and the gate for importing real data *(A1: proposed as not required for completion, Q8)*.
 
@@ -334,10 +425,14 @@ step's status follows D3 regardless. The same field is how any step reports a pa
 | `status` | `pending` → `active` → `superseded` \| `deactivated`; `pending` → `cancelled` |
 | `supersedesId` | the version this replaces |
 | `effectiveAt` | when a `pending` version becomes printable (D8 "Change rules") |
-| `createdBy`, `createdAt`, `createdIp`; `activatedAt`; `cancelledBy`, `cancelledAt` | |
+| `createdBy`, `createdAt`, `createdIp`; `activatedAt`; `cancelledBy`, `cancelledAt`; *(A2)* **`deactivatedBy`, `deactivatedAt`, `deactivateReason`** (10–500 characters, required by the route), and **`supersededAt`** | each set by the one operation that moves the status there; the no-`UPDATE` trigger allows only `status` and these columns to change |
 
 Constraint: at most one `active` and one `pending` row per `("tenantId", purpose)` (partial unique indexes).
 No `UPDATE` of `detailsCiphertext`, `scheme`, `accountName` or `purpose` after insert (trigger); a change is a new row.
+*(A2)* M6 as built (`1757800000000`) has no deactivation or supersession columns. If M6 has not run on any shared
+database, Luke adds them to M6 in place; if it has, an additive migration adds them, and its `down()` drops them
+(losing only deactivation reasons recorded since) `[UNVERIFIED: whether M6 has run on dev; Luke checks
+`migrations` on meru-dev first]`.
 
 **Encryption.** AES-256-GCM through `credential-cipher.ts`, **extended additively** with a `keyId` in the envelope
 and **associated data** `"bank-account:" + tenantId + ":" + id`, so an envelope moved to another row or another
@@ -649,7 +744,7 @@ Each row: migration → entity registration → services → routes → specs �
 
 | # | What | Depends on | Rollback |
 |---|---|---|---|
-| 1 | **M6 `AddFirmSetup`**: `tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts` (with its trigger and partial unique indexes), `import_runs`; ENABLE + FORCE, `tenant_isolation`, grants to `meru_app` only; `completedAt` set for firms whose legacy `onboardingComplete` is true; `timezone` copied from `settings.branding.timezone`. Register in `ALL_MIGRATIONS`, `ALL_ENTITIES` (`TenantProfile`, `TenantOnboarding`, `TenantBankAccount`, `ImportRun`) and `MigrateService.rlsMigrations` (these are tenant tables; confirm the dynamic loop covers them, else list them) | *(A1)* **nothing in ADR 0028**: M6 references no `kind`, `partnerId` or D12 table; timestamp taken at build time, the next free above the newest file in `src/migrations/` | M6 `down()` (§7) |
+| 1 | **M6 `1757800000000-AddFirmSetup`** *(A2: the timestamp is kept; ADR 0028's M1 takes the next free one)*: `tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts` (with its trigger and partial unique indexes), `import_runs`; ENABLE + FORCE, `tenant_isolation`, grants to `meru_app` only; `completedAt` set for firms whose legacy `onboardingComplete` is true; `timezone` copied from `settings.branding.timezone`. Register in `ALL_MIGRATIONS`, `ALL_ENTITIES` (`TenantProfile`, `TenantOnboarding`, `TenantBankAccount`, `ImportRun`) and `MigrateService.rlsMigrations` (these are tenant tables; confirm the dynamic loop covers them, else list them) | *(A1)* **nothing in ADR 0028**: M6 references no `kind`, `partnerId` or D12 table; timestamp taken at build time, the next free above the newest file in `src/migrations/` | M6 `down()` (§7) |
 | 2 | `credential-cipher.ts`: `keyId` and associated data, additive; connector envelopes without `keyId` still decrypt | — | revert; no stored data uses the new form yet |
 | 3 | Pack schema: `firmSetup` and the D10 mapping extensions (Zod, `npm run packs:schema`, loader key list, `config-pack-loader.service.spec.ts`) | — | revert the commit; packs omitting the keys still load |
 | 4 | `ImportService`: run rows, hash binding, chunked commit through `CrmService`, coded errors (the `:436` fix), audit, **the S2 gate in the same release** (`isCurrentAcknowledged`, refusing every commit until ADR 0029 ships, and the `IMPORT_HOSTING_GATE` switch), the new transforms | rows 1, 3; the gate's service stub from row 5 | revert; `import_runs` rows stay as history |
@@ -677,8 +772,9 @@ Each row: migration → entity registration → services → routes → specs �
 **M6 forward** creates four tables and backfills two things (`completedAt` from the legacy flag; `timezone`). It
 modifies no existing column; `settings.branding` is read, never written.
 
-**M6 `down()`** drops the four tables. It **loses every firm profile, every bank account, every import-run record
-and every onboarding state** written since M6. Records imported through the importer stay (they are
+**M6 `down()`** drops the four tables. It **loses every firm profile (`tenant_profiles`: legal name, registrations,
+address, GST answer), every bank account, every import-run record and every onboarding state**, including the
+`completedViaLegacyFlag` marks (the legacy `settings.branding.onboardingComplete` flag still holds afterwards), written since M6. Records imported through the importer stay (they are
 `universal_entities` rows). Pre-M6 data in `settings.branding` is intact, so the legacy completion flag still holds.
 **Before running `down()` on any environment where a real firm has entered bank details, export them for that firm
 admin or do not roll back: forward-fix only once a real firm has completed S5.**
@@ -727,6 +823,9 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 | 31 | *(A1)* `GET /tenant/onboarding` with no storage driver | `brand.unavailable: [{part: "logo", reason: "storage_not_configured"}]`; status not `blocked` |
 | 32 | *(A1)* Generate `tax_invoice` with `gstRegistered` null, false, true without the business number, true with it; `cost_agreement` with no `assignedTo`, an agent with no credential | refused naming `gstRegistered` twice, then the registration, then printed; refused naming `practitioner.credential` twice |
 | 33 | *(A1)* `GET /platform/tenants/:id/onboarding` and `PUT /platform/tenants/:id/profile` as `platform_admin`, as a firm admin, under impersonation | 200 with a CRITICAL row on the firm first; 403; 403 |
+| 37 | *(A2)* Resolve AU's `tax_invoice`; merge a base with two same-type blocks against an empty overlay array, and against an overlay naming that type | blocks deep-equal the base's; base unchanged; the load fails "ambiguous identity" |
+| 35 | *(A2)* `tax_invoice` for an AU firm with ABN and `gstRegistered: true`; base, CA, UK and NZ firms | header prints legal name and ABN on every page; 409 `MER-RES-0007` `no_registration_declared` |
+| 36 | *(A2)* Load a pack whose template requires a registration it never prints | the load fails naming the template |
 | 34 | *(A1)* Generate an invoice that prints bank details, then search for its account number; read the filed document's `metadata` and audit entry | no hit; `printsBankDetails: true`, no digits |
 
 
@@ -745,6 +844,8 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 | Q7 | Who writes the hosting notice's text and when ADR 0029's register is complete, since S2 and every import wait on it | Jonas, Theo, counsel |
 | Q8 | *(A1)* Is the hosting acknowledgement required to **complete** setup, or only to **import**? Recommended: import only, dry runs allowed before it (D5) | **operator** |
 | Q9 | *(A1)* Must the cost agreement name the responsible registered agent and their number, and is the record's assigned user that agent? | counsel `[NEEDS DATA]` |
+| Q11 | *(A2)* May firms issue the AU tax invoice (title, legal name, ABN; no GST line) before counsel answers Q4? Recommended: yes, and say it is incomplete | **operator** |
+| Q12 | *(A2)* Do CA, UK and NZ firms need a plain invoice with no tax claim before their tax numbers are declared? Recommended: not now | **operator** |
 | Q10 | *(A1)* May `IMPORT_HOSTING_GATE` be set `off` on the dev service for the HubSpot rehearsal? Recommended: yes, dev only, in writing (D5) | **operator**, Jonas |
 
 ---
@@ -784,4 +885,14 @@ D5, Q10).
 
 **Withdrawn:** the reveal route in this release; the card-guard exemption; the "countries" input in S6; M6's
 dependency on ADR 0028.
+
+## 12. Second amendment (A2) — Kyle, 2026-12-18, rulings on the first build slice. Not yet re-gated.
+
+| # | Ruling | Where |
+|---|---|---|
+| 1 | A country's registration prints in the overlay's template `header` (a string, merged by key): no merge or schema change; AU 2.16.0's header and `requires` given exactly, with **no `blocks` key** (an empty or same-type `blocks` array in an overlay corrupts the base through a merge defect, measured and specified); no GST line or amount until counsel (Q4, Q11) | D4a |
+| 2 | No tax invoice anywhere without a declared and printed registration: base `requiresTrue` on GST registration, a generation rule (`no_registration_declared`) and a load-time check; base 2.17.0, AU 2.16.0, CA, UK and NZ 2.11.0 | D4a |
+| 3 | `MER-VAL-0007` and `MER-RES-0007` accepted as built | D4a |
+| 4 | Bank-account deactivation and supersession columns; §7 names the profile loss; M6 keeps `1757800000000`; `completedViaLegacyFlag` with `completedAt: null` | D3, D8, §6, §7 |
+| 5 | The invitation preview and `allowedCountry` | ADR 0037 D1 (invitations) |
 

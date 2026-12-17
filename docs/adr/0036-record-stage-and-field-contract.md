@@ -453,8 +453,9 @@ dashboard, and the response may be cached for 5 minutes per operator, in memory 
   - `client` means holding only the client role.
   - `staff` means holding any of `staff`, `firm_admin`, or the practice roles.
 - `tenant-provisioning.service.ts:1117` and `:1151` return `{ staff, clients }` instead of one total.
-- 0028 D4's `userCounts` by role already assumes this split. Showing one total would count a firm's applicants as its
-  seats.
+- **One shape everywhere: `{ staff, clients }`**, counted over users with status `active` or `invited`. ADR 0028
+  D4's `userCounts`, the partner's firm detail and this operator list all use it (0028 D13.4, 2026-12-17). A user
+  holding neither kind of role is in neither count. Showing one total would count a firm's applicants as its seats.
 
 **Rollback.** Remove the routes and revert the count shape. The audit rows stay.
 

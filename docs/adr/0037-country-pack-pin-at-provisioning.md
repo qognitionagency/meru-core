@@ -7,8 +7,13 @@
 - **D2, as applied**: the dev demo firm is pinned to AU (dev only). Production gets the read-only preview first, and
   the operator supplies each firm's country after seeing it.
 
-**Still Proposed, with recommendations:** the no-overlay country exception (D1), the partner's allowed countries (D1),
-and `pinnedVersion` as a label (D4). The accepted decisions' implementation still passes Owen. Implementation Luke (`backend-dev`),
+**Still Proposed, with recommendations:** the no-overlay country exception (D1; **built and gated, not accepted**),
+the partner's allowed countries (D1, now specified in 0028 D13.1), and `pinnedVersion` as a label (D4).
+
+**Amended 2026-12-17 (Kyle), after Owen's gate of ADR 0028:** partner countries live on `tenants."allowedCountries"`,
+not a "partners row" (there is none), and "not in your agreement" has its own code, `MER-TENANT-0017` (D1 below,
+0028 D13.1); the pinned / none / missing states apply to `kind = 'firm'` tenants only (D2 below, 0028 D13.8); the
+preview route is recorded as built (D2). The accepted decisions' implementation still passes Owen. Implementation Luke (`backend-dev`),
 dashboard and ImmiStack changes Mira (`frontend-dev`). **Gates: Owen (`quality`) mandatory; Anton (`secops`)
 recommended:** D2's backfill pins other tenants under `runAsGod`. Operator decisions are in §7. The recommended answer
 is given for each.
@@ -83,12 +88,17 @@ default.
   (expected none; the service already upserts on that pair, `config-pack.service.ts:175-186`). Rollback: drop the
   index.
 
-**Partner tier (0028).**
-- The `partners` row gains `allowedCountries: string[]` per vertical, set by a Meru admin from the partner agreement,
-  never by the partner.
+**Partner tier (0028; corrected 2026-12-17, specified in 0028 D13.1).**
+- A partner is a `tenants` row (0028 D1), so the list is the column `tenants."allowedCountries" text[] NOT NULL
+  DEFAULT '{}'`, partner rows only, written by a Meru admin only (`POST /platform/partners`,
+  `PATCH /platform/partners/:id/countries`) and enforced by 0028 D1 rule 7. Empty means the partner may create no
+  firm. House partners get the active overlays of their vertical when 0028's M1 runs.
 - `POST /partner/firms` requires `country`, which must be in that list **and** have an active overlay.
-  - Otherwise 403 `MER-AUTH-0009` ("not in your agreement") or 400 `MER-VAL-0006` ("no country pack").
-  - The partner sees the intersection as its picker (`GET /partner/countries`).
+  - Otherwise **403 `MER-TENANT-0017`** ("This country is not in your agreement"; proposed, next free after 0016) or
+    400 `MER-VAL-0006` ("no country pack"). Not `MER-AUTH-0009`: the role is fine, the agreement refuses.
+  - G2's `createFirm` writes the firm and its pin in one transaction.
+  - The partner sees the intersection as its picker (`GET /partner/countries`, `partner_superadmin` and
+    `partner_admin`).
 - Signup invites (`POST /tenants/invitations`) gain `allowedCountry`, like `allowedVertical` today.
 
 **New error code (proposed):** `MER-TENANT-0016` `TENANT_COUNTRY_PACK_REQUIRED` (D3). 0010 to 0015 are claimed by ADRs
@@ -104,7 +114,9 @@ default.
 - Provisioning runs in `runAsSystem` (signup `:245`, provisioning `:706`), and the pin row is written with the new
   tenant's id inside that transaction.
 - `config_packs` rows are not tenant data.
-- `allowedCountries` lives on the partner row, which only Meru admins write (0028 W-rules).
+- `allowedCountries` is a column of the partner's own `tenants` row. Only a bypass session (a Meru admin under
+  `runAsGod`) may change it (0028 D1 rule 7); the partner login reads that one column of its own row (0028 M2's column
+  grant and C27's restrictive policy).
 
 **Rollback.** Code revert. `country` becomes optional again and pins are no longer created. Pins already created stay
 valid and are what the firm wants. M-0037a has its `down`.
@@ -140,6 +152,17 @@ rolled back.
 - Materialised workflows (`POST /workflows/pack/materialise`) stay as they were until the operator re-materialises
   them, and existing instances keep their definitions.
 - **Tell the firm before pinning.** The preview counts are what to tell them.
+
+**Firms only (2026-12-17, 0028 D13.8).** The states `pinned`, `none` and `missing` are defined for `kind = 'firm'`
+tenants only. Partner and platform tenants (0028 Release A) carry `countryPack: null`, are not listed by the
+preview, are not counted by `/health/capabilities`, and are never refused by `CountryPackGuard`. Before 0028's M1
+there is no `kind` and every tenant is a firm, as built; Release A adds the filter with M1.
+
+**As built:** the preview is a list, `GET /platform/country-packs/preview` (`platform.controller.ts:72`,
+`platform_admin`, `runAsGod` under the operator's own tenant, writes nothing): every firm in state `missing`, the
+countries it could be pinned to, the count per state and whether enforcement is on. The per-firm preview with
+record counts described above is **not built** (grep for `country-pack-preview` and `countryPackPreview` in `src`,
+2026-12-17: only the list route). Until it is, the operator reads the list, then pins firm by firm.
 
 **How the operator sees unpinned firms.**
 - The operator's tenant list and stats (`tenant-provisioning.service.ts:1099-1170`) return
@@ -266,7 +289,9 @@ Three stages, in this order. Each ships and is verified on dev before the next s
 - Switch on per D3's condition.
 - Rollback: switch `off` (no code deploy needed), then revert if needed.
 
-**Later, with 0028 Release A:** partner `allowedCountries` (still Proposed). Rollback with that release.
+**Later, with 0028:** the `allowedCountries` column and its rule with Release A (M1), and the `kind = 'firm'`
+filter on the states in the same release; `country` on `POST /partner/firms`, `GET /partner/countries` and the
+countries route with Release B2. Rollback with each release.
 
 ## 5. Consequences
 
@@ -291,8 +316,11 @@ Decided 2026-12-17:
   `[NEEDS DATA: the operator's country per firm, after the preview]`.
 
 Still open (recommendation first):
-1. **No-overlay country at provisioning:** recommended **refuse, except an operator-only "no country pack" with a
-   reason**. The alternative is to provision on the base pack silently.
-2. **Partner countries:** the agreement lists them, and a Meru admin enters them. `[NEEDS DATA: the first partner's
-   countries; expected AU only]`.
+1. **The operator-only "no country pack" exception (D1). Built and gated, still Proposed.** Recommended: **accept it
+   as built.** Only `POST /tenants` (`platform_admin`) may send `countryPack: "none"` with a 10–500 character reason;
+   the decision is stored and audited CRITICAL; signup and the partner route cannot use it. The alternatives are
+   refusing every firm in a country with no pack (which blocks the demo firm and any pilot ahead of its pack) or
+   provisioning on the base pack silently (the fault this ADR exists to end).
+2. **Partner countries:** recommended **accept 0028 D13.1** (a column on the partner's `tenants` row, Meru admin
+   only, empty means none). `[NEEDS DATA: the first partner's countries; expected AU only]`.
 3. **`pinnedVersion`:** recommended **accept "label, not lock" for now**. Locking waits for ADR 0034.

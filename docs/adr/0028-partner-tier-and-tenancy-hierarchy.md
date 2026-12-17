@@ -19,9 +19,18 @@ host and the per-partner sending domain, because the partner tier cannot be hand
 them; D8's lead-intake rename target is corrected to `referredBy`, because `referrer` is already taken
 (§12 item 3); **§6A (new)** is the implementation order Luke follows. Status stays **Proposed**.
 
+**Amended a fifth time, 2026-12-17 (Kyle, A5), after Owen's first gate: FIX, not BLOCK.** His ten items and the
+fifteen `it.todo` questions in his failing specs are answered in **D13 (new)**; §13 maps each to its answer. In
+short: a partner's countries are `tenants."allowedCountries"`; a partner on a firm route, and a dead grant, are 404;
+the exception filter writes grant refusals; guards read the grant from the verified token, everything after them from
+`TenantStore.grant`; counts are `{staff, clients}`; the partner's name on a Qognition address; one partner domain, the
+user's account picks the firm; `POST /tenants` defaults to the house partner; ADR 0037's states are for firms only;
+M1 loses its fixed timestamp; B0 defines an MFA-verified session. Status stays **Proposed**; Anton reviews D13.6 and
+D13.10.
+
 **May Luke start?** (Anton, round 3.) Release 0: yes, once the Wave 0 commit is gated. Release C: yes. Release A:
-yes to build; M1 does not run in production until Q2 is read (C25 and C26 are now in the text). B0: once Anton's
-MFA design lands. B1: the pool spike now; M2, the key and the binding rows only after Anton confirms C27–C31 as
+yes to build; M1 does not run in production until Q2 is read (C25 and C26 are now in the text). B0: once Anton has
+reviewed D13.10 (A5). B1: the pool spike now; M2, the key and the binding rows only after Anton confirms C27–C31 as
 written and Jonas's `meru-dev` checks (§6 "Rehearsal") pass. B2: no, until B0 and B1 are live and C27, C32 and C33
 are confirmed. Full table in D11.
 
@@ -254,6 +263,7 @@ whether Neon's proxy rewrites the backend pid seen by the client (irrelevant to 
 |---|---|---|
 | `kind` | `varchar(16) NOT NULL` | `CHECK (kind IN ('platform','partner','firm'))`. Not a Postgres enum (R12) |
 | `partnerId` | `uuid NULL`, `REFERENCES tenants(id) ON DELETE RESTRICT`, indexed | `CHECK ((kind = 'firm') = ("partnerId" IS NOT NULL))` |
+| `allowedCountries` *(A5)* | `text[] NOT NULL DEFAULT '{}'` | partner rows only; a Meru admin writes it; empty means no firm may be created. D13.1 |
 
 **Invariants the database enforces (trigger `app.enforce_tenant_hierarchy()`, `BEFORE INSERT OR UPDATE ON
 tenants`, installed by M1):**
@@ -267,6 +277,7 @@ tenants`, installed by M1):**
    the setting.
 5. A firm's `vertical` equals its partner's `vertical`. Applies only to `kind = 'firm'` rows.
 6. At most one `kind = 'platform'` row (partial unique index).
+7. *(A5)* `allowedCountries` changes only when `app.rls_bypassed()` (D13.1).
 
 **Who lives where:** Meru admins in the single `platform` tenant; partner staff in their partner's tenant, holding
 only partner roles (D7); firm users in their firm's tenant, holding only `firm_admin`, `staff`, `client` (and
@@ -620,7 +631,7 @@ in the error.
 | Field | Only writer |
 |---|---|
 | `principal` | `TenantBindingInterceptor`, from `request.user` |
-| `grant` | `TenantBindingInterceptor`, from a signed `gid` claim, scopes re-read from the grant row |
+| `grant` | `TenantBindingInterceptor`, from a signed `gid` claim, scopes re-read from the grant row. Guards, which run first, read `request.user.impersonatedBy.grantId` instead (A5, D13.3) |
 | `gate` | `PartnerProvisioningGateway`, `PartnerStaffGateway` |
 | `selfService` | the `@PartnerSelfService()` handler wrapper (D7) |
 | `auditChannel` | `AuditService` |
@@ -688,7 +699,7 @@ D7's self-service list; write anything on its own login.
 
 **`firm_usage_snapshots`** (new, one row per firm per day): `id`; `tenantId` (the firm; `tenant_isolation`
 written explicitly in M3); `partnerId` (the firm's partner on the snapshot date); `snapshotDate` (`UNIQUE
-("tenantId", "snapshotDate")`); `firmStatus`, `plan`; `userCounts` jsonb (counts by role, never identities);
+("tenantId", "snapshotDate")`); `firmStatus`, `plan`; `userCounts` jsonb (`{staff, clients}`, D13.4; never identities);
 `activeUsers30d`; `lastActivityAt` (`null` renders as "no data", never "inactive"); `storageBytes` (`null` when not
 measured); `computedAt`. Written only by the daily `firm-usage-snapshot` job through `runTenantBoundSweep`
 (`kind = 'firm'`). **What counts as an active firm and a seat is ADR 0032's.** `[NEEDS DATA: founder's definition]`
@@ -696,10 +707,10 @@ A partner that loses a firm on transfer keeps seeing that firm's past snapshots 
 
 **Never visible to a partner without a grant:** any row of any table outside W3's list.
 
-**(A5) Counts split staff from clients.** `userCounts` counts by role, and the operator's existing
-tenant list counts every user, clients included (`tenant-provisioning.service.ts:1117`, `:1151`). Before any
-partner or operator screen shows "users", the split and the platform-admin cross-firm billing and queue read are
-specified in [ADR 0036](0036-record-stage-and-field-contract.md) D6.
+**(A5) Counts split staff from clients.** One shape everywhere, `{ staff, clients }`, with ADR 0036 D6's
+definitions (D13.4). The operator's existing tenant list counts every user, clients included
+(`tenant-provisioning.service.ts:1117`, `:1151`); it changes to the same shape. The platform-admin cross-firm
+billing and queue read is [ADR 0036](0036-record-stage-and-field-contract.md) D6.
 
 ### D5 — Firm-granted access: a firm admin approves a named person, for at most 24 hours from approval, to view the firm's app read-only as a user the firm chooses. Every view, every result and every refusal is written in the firm's own log before anything is sent.
 
@@ -753,7 +764,7 @@ UPDATE ON firm_access_grants`:
    extension.** `documents` off unless turned on. A `firm_admin` subject needs the confirmation naming what it
    exposes. The founder may raise the ceiling only with a stated reason, by migration.
 3. **Use.** `POST /partner/access-grants/:id/session` (or the `/platform/` twin). G3 checks the grant, the caller =
-   `granteeUserId`, the caller active and **the caller's session MFA-verified** (403 `MER-AUTH-0020`, proposed).
+   `granteeUserId`, the caller active and **the caller's session MFA-verified** (403 `MER-AUTH-0004`, D13.10; the proposed `0020` is withdrawn).
    It signs an access token only: `sub` = subject, `tenantId` = firm, `roles` = the subject's, `imp`, `gid`, `ro:
    true`, lifetime `min(15 minutes, expiresAt − now)`. No refresh token, no session row. Every mint is audited.
 4. **Revoke.** Any `firm_admin`, any time. The next query fails (W4).
@@ -795,11 +806,13 @@ show on the firm's access screen, which lists every live grant and request.
   and the firm's audit view renders a `used` entry with no matching `result` as "result not recorded", never as
   zero.)
 - **Refusals** (`MER-AUTH-0017`, `0019`, a 404 under a grant, an `assert_live_grant()` failure) write
-  `access_grant.refused` with the same fields before the refusal is sent; failure → 503.
+  `access_grant.refused` with the same fields before the refusal is sent; failure → 503. *(A5)* The writer is the
+  global exception filter, because guards run before interceptors; statuses are in D13.2.
 - All grant-context audit writes go through `auditChannel` (binding row 2): the app pool, bound to the firm, no
   grant, no bypass, its own query runner, single-use per entry. Partner principals' own audit entries use the same
   channel bound to the partner's tenant.
-- Lifecycle events are written to the firm's log with the same identity fields, mirrored to the partner's log. ADR
+- Lifecycle events are written to the firm's log with the same identity fields, mirrored to the partner's log
+  **without any firm user's name, email, IP or user agent** (A5, D13.4). ADR
   0023 D13's `impersonatedBy` gains `operatorKind` and `grantId`.
 
 **Meru admins.** `POST /tenants/:id/impersonate` requires a live grant from B2 onward, otherwise 403
@@ -826,13 +839,14 @@ Error codes marked "proposed" are the next free numbers by grep on 2026-11-17; r
 
 | Route | Effect |
 |---|---|
-| `POST /platform/partners` `{name, slug, vertical, superadminEmail}` | creates a `kind = 'partner'` tenant and a `partner_superadmin` invitation; returns `{partner, inviteUrl, inviteSent}` **to a Meru admin only**, audited CRITICAL, until mail is verified (Q13) |
+| `POST /platform/partners` `{name, slug, vertical, superadminEmail, allowedCountries}` *(A5)* | creates a `kind = 'partner'` tenant and a `partner_superadmin` invitation; returns `{partner, inviteUrl, inviteSent}` **to a Meru admin only**, audited CRITICAL, until mail is verified (Q13) |
 | `GET /platform/partners`, `GET /platform/partners/:id` | list and detail |
 | `POST /platform/partners/:id/superadmin-invite` | issue or resend |
 | `PATCH /platform/partners/:id/suspend`, `/resume` | the partner's staff cannot sign in `[UNVERIFIED: login refuses users of a suspended tenant; local.strategy.ts:99-100 checks user status only]`; all live grants to that partner revoked; its firms keep working |
 | `POST /platform/partners/:id/firms/transfer` `{toPartnerId, firmIds[]}` | sets `partnerId` under `runAsGod`; revokes the old partner's grants; clears partner-keyed caches; audits in each firm's and both partners' logs |
 | `POST /platform/partners/:id/offboard` `{mode: 'transfer' \| 'retire'}` | **(C8)** `transfer` moves every firm, by default to the house partner of its vertical. `retire` only at zero firms: a soft delete like `softDeleteTenant` (`tenant-provisioning.service.ts:571`), staff locked, sessions and tokens revoked, audit rows kept, nothing deleted. Partner staff names and emails stay in firm logs for the firm's retention period `[NEEDS DATA: Q8]`. No `purge`, no `export` |
-| `POST /tenants` (existing) | gains required `partnerId` |
+| *(A5)* `PATCH /platform/partners/:id/countries` `{allowedCountries}` | the partner's agreement countries (D13.1); CRITICAL audit naming the old and new lists |
+| `POST /tenants` (existing) | gains **optional** `partnerId`, defaulting to the house partner of its vertical (A5, D13.7) |
 | `POST /tenants/invitations` (existing) | gains `partnerId` (`NULL` = the house partner of the invite's vertical) |
 
 **Partner → firm** (`src/partners/`, `@Roles` naming partner roles only, **every route requiring an MFA-verified
@@ -842,7 +856,8 @@ session (C21)**):
 |---|---|---|
 | `GET /partner/firms`, `GET /partner/firms/:id` | all partner roles | directory and latest snapshot; another partner's firm → 404 |
 | `GET /partner/usage?from&to` | all partner roles | snapshots |
-| `POST /partner/firms` `{name, slug, plan, firmAdminEmail}` | `partner_superadmin`, `partner_admin` | G2: creates the firm and emails the first `firm_admin` invitation. Returns `{firm, inviteSent, firstAdminDomainMatchesPartner}`; **no link, no token**. `partnerId` in the body → 400 |
+| `POST /partner/firms` `{name, slug, plan, country, firmAdminEmail}` *(A5)* | `partner_superadmin`, `partner_admin` | G2 (`createFirm`): creates the firm and its country pin in one transaction (D13.1); a country outside the agreement → 403 `MER-TENANT-0017`, one with no overlay → 400 `MER-VAL-0006`; creates the firm and emails the first `firm_admin` invitation. Returns `{firm, inviteSent, firstAdminDomainMatchesPartner}`; **no link, no token**. `partnerId` in the body → 400 |
+| *(A5)* `GET /partner/countries` | `partner_superadmin`, `partner_admin` | G1: the agreement's countries that have an active overlay (D13.1) |
 | `POST /partner/firms/:id/admin-invite` | same | **re-send only**: allowed only while the firm has zero users other than the pending invitee, to the same address; never creates a user. Otherwise 409 `MER-TENANT-0012` (proposed). A wrong address is corrected by a Meru admin |
 | `PATCH /partner/firms/:id/suspend`, `/resume` | same | G2; logged in the firm's log and emailed to every firm admin |
 | `GET /partner/users`, `POST /partner/users`, `PATCH /partner/users/:id`, `PUT /partner/logo` | `partner_superadmin` | G4 |
@@ -906,7 +921,8 @@ read-only partner login.
 **MFA (C7, C21).** Every `/partner/*` route requires an MFA-verified session; the seven self-service handlers are
 the only exception, because they are how a user enrols. Minting a grant session requires it for `platform_admin`
 too. Enforcement is designed by Anton (roadmap Phase 2; `mfaRequired` is read by nothing today) and ships as
-**Release B0, before B2**. **House-partner staff accounts are created only after B0 is live.**
+**Release B0, before B2**. **House-partner staff accounts are created only after B0 is live.** *(A5)* What makes a session MFA-verified, the
+guard and the error code: D13.10.
 
 ### D8 — ADR 0016's in-firm referral role is renamed `referrer`
 
@@ -1011,7 +1027,7 @@ Global email uniqueness is the unique index; gateways map a violation to the sam
 | **C** | D8: lead-intake rename, M4. **Luke may start: yes** | none; independent; may go any time | lead-intake specs; `cross-tenant.sh` 10/10 |
 | **A** | M1: `kind`, `partnerId`, tenants trigger, **`app.current_partner_id()` and `app.current_user_id()` (C24)**, family-only users trigger firing only on `roles`/`status`/`"tenantId"` changes (C25), house partner (one: production holds only `immigration`), platform tenant marked only if it holds only `platform_admin` users (C25), `tenant_signup_invites."partnerId"`; `scripts/seed-demo.js` creates a platform tenant and house partners. **Luke may start: yes, to build. M1 does not run in production until Q2 is read** | Q1 names; **Q2 production read**, and a fresh platform tenant first if Q2 shows a mixed tenant (C25); both Wave 0 migrations applied (C26; true today, §1.6); rehearsal on `meru-dev` (§6) | rows 22, 24, 41, 66, 67; `cross-tenant.sh` 10/10; full suite unchanged; a tenant update and a firm-user login succeed afterwards |
 | **A2** *(A4)* | D12: M5 (`tenant_brands`, `tenant_domains`, `brand_assets`, their policies and triggers, the copy of today's `settings.branding`); brand resolution; `GET /tenants/resolve` rewritten; `PUT /tenant/branding` writing firm overrides within the partner's bounds; brand-asset upload and the public asset route; domain claim and DNS verification; platform routes that set a partner's brand and domains and activate a host; CORS and mail sender/link host from data. **Luke may start: once A is live** (it needs `partnerId`). No partner login, role or route | A live; Q18–Q21 answered or defaulted as D12 states; Anton re-reviews D12 | §7 rows 77–89; `cross-tenant.sh` 10/10; a firm login page on a verified host shows the right brand and no other tenant's; an unverified host resolves nothing |
-| **B0** | MFA enforcement for every principal that can mint or reach `/partner/*` (Anton designs). **Luke may start: once Anton's design lands**; nothing here blocks it | Anton's design | its own suite |
+| **B0** | MFA enforcement for every principal that can mint or reach `/partner/*` (*A5:* specified in D13.10; Anton reviews it). **Luke may start: once Anton has reviewed D13.10**; nothing else blocks it | Anton's review of D13.10 | its own suite; §7 row 97 |
 | **B1** | **Spike first** (D2 "Pools"); **Luke may start the spike now.** Then M2: `meru_partner` login, its `SELECT` grants, `meru_crypto` and pgcrypto (C30), `meru_ctx_owner`, the signed context built per C28 (`app.context_hmac_keys`, `app.verified_ctx()`), the definer hardening and `TEMP`/`CREATE` revokes (C14), W2 and the partner W6 policies **including `tenants` (C27)**, W5, the full `app.enforce_user_roles()`. Code: pool selection, the `typeorm` pin and structural spec, replication refusal, certificate verification on the new pool, explicit `end()`, poisoned-connection destruction (C28 f), the binding rows, the per-pool self-test with the all-schema privilege check (C31). **No partner role, no route, no grant login** (C17). Jonas provisions the login, the key row per C29 and `DATABASE_PARTNER_URL`, `DB_CONTEXT_HMAC_KEY`. **M2, the key and the binding rows land only after** Anton confirms C27–C31 as written and the `meru-dev` checks pass | Anton's confirmation; the `meru-dev` checks (§6 "Rehearsal"); ADR 0023 D11-A's privilege check built for all four roles | rows 5, 6, 24, 28, 46 (`tenants` part), 50, 54, 57, 64, 65, 68–74; `rls:verify` against app and partner URLs; `cross-tenant.sh` 10/10; **`/jobs/tick` daily and fast, login and refresh against staging**, because W5 changes bypass for every firm request |
 | **B2** | M3: `meru_grant_reader` login, all its grants, its W6 policies, `app.grant_is_live()`, `app.grantee_is_current()`, `app.assert_live_grant()`, `firm_usage_snapshots`, `firm_access_grants`, `firm_admin_change_events`, `securityStampAt`, the grant trigger and CHECKs. Code: the store lock and channels (C18, C19), self-service list and MFA on `/partner/*` (C21), roles, guards, gateways, routes, grant flow, audit (C22), the impersonation change, jobs. Jonas provisions `DATABASE_GRANT_URL` | **Luke may start: no**, until B0 and B1 are live and Anton confirms C27, C32 and C33 as written. B0 live; ADR 0023 D13 implemented; route-inventory test present | §7 rows 1–91 except the Step D-only checks, written failing first (row 46 in full); `rls:verify` against all three URLs; `cross-tenant.sh` 10/10 |
 | **Step D** | the first non-house partner is created; an operational act | Owen SHIP on rows 1–91 with no skips; Anton APPROVE; `cross-partner.sh` green on the deployed host; **C10** partner console on its own origin, `meru-dashboard/CLAUDE.md` §1 updated; **C12** holders named and break-glass register in use, `Security.tsx:45-46` corrected; **mail proven** to a non-owner address; login refuses suspended-tenant users; **Q15 answered** (recommended: closed, by C27's policies in B1 and B2) | **after D, rollback is forward-fix only** |
@@ -1061,7 +1077,7 @@ decisions, so they are made here. ADR 0031 keeps the presentation half (§9).
 **The overridable list (fixed in code):** `displayName`, `emailDisplayName`, `logo` (all four asset columns),
 `colors`, `supportEmail`, `supportUrl`, `privacyUrl`, `domains` (D12.4). A firm may set a field only if it is on
 this list **and** in its partner's current `firmOverridable`. Default for a new partner: `displayName`,
-`emailDisplayName`, `logo`, `colors`, `privacyUrl` (Q20).
+`logo`, `colors`, `privacyUrl` (Q20; *(A5)* `emailDisplayName` dropped so the partner's name is the sender, D13.5).
 
 **Never in the brand, for anyone.** The hosting disclosure (ADR 0029 D4), `isSignature: false`, the SANDBOX
 provenance label, "not legal advice" and every other honesty label are rendered from their own sources; no brand
@@ -1103,7 +1119,7 @@ existing firms see no change `[NEEDS DATA: Q1 names; the current ImmiStack asset
 |---|---|
 | `id`, `"tenantId"` (the owner: platform, partner or firm) | |
 | `hostname` | `varchar(253)`, lowercase ASCII (IDNA converted to punycode by the service), `CHECK` on a hostname pattern; immutable |
-| `purpose` | `'app'` (the product app's host; staff and clients sign in there) or `'mail'` (sending domain); immutable |
+| `purpose` | `'app'` (the product app's host; staff and clients sign in there), `'mail'` (sending domain) or, *(A5)*, `'console'` (the partner console's host; partner and platform rows only, D13.6); immutable |
 | `status` | `pending → verified → active`; `active ↔ suspended`; any → `revoked` (terminal) |
 | `verificationTokenHash` | `bytea`, SHA-256 of the token; the token itself is returned once and never stored |
 | `verifiedAt`, `activatedAt`, `activatedBy`, `suspendedAt`, `suspendReason`, `revokedAt`, `revokedBy`, `revokeReason` | set by trigger or by the named operation that moves the status |
@@ -1117,9 +1133,9 @@ existing firms see no change `[NEEDS DATA: Q1 names; the current ImmiStack asset
   serves anything without proof (R26). The loser of a race gets 409 `MER-TENANT-0013` (proposed; next free after
   0028's 0011 and 0012 by grep of `src/common/types.ts`, 2026-12-17; re-grep).
 - **Who may claim:** a `platform_admin` for any tenant (`runAsGod`); a partner for itself (B2, G4, `partner_superadmin`);
-  a firm for itself only if `domains` is in its partner's bounds. `mail` rows only on partner and platform tenants
-  in this release (firm mail goes out on its partner's domain, D12.7). Limits in this release: a partner holds at most
-  one live `app` and one live `mail` host, a firm at most one live `app` host (Q21).
+  a firm: **refused for now** (A5, D13.6: one partner domain, no firm host). `mail` rows only on partner and platform tenants
+  in this release (firm mail goes out on its partner's domain, D12.7). Limits in this release *(A5)*: a partner holds at most
+  one live `app`, one live `mail` and one live `console` host; a firm holds none (D13.6).
 - **Hostname rules** (service and trigger): two or more labels, each at most 63 characters; no wildcard; no IP
   literal; not equal to or under `BASE_DOMAIN`, any suffix in a new `PLATFORM_DOMAIN_SUFFIXES` setting, `onrender.com`
   or `vercel.app`; not itself a public suffix `[UNVERIFIED: a public-suffix library that passes check:cjs]`.
@@ -1139,7 +1155,9 @@ existing firms see no change `[NEEDS DATA: Q1 names; the current ImmiStack asset
   tenant `[UNVERIFIED: expected zero on production; Jonas counts before A2]`, and `resolveByHost` stops reading
   `settings` in the same release.
 
-**D12.5 — Resolution by host and sign-in by host.** `GET /tenants/resolve?host=` (`@Public`), in order:
+**D12.5 — Resolution by host and sign-in by host.** *(A5: read with D13.6. One partner domain for every firm;
+step 1 stays in code but is not a supported sign-in host; the user's account identifies the firm.)*
+`GET /tenants/resolve?host=` (`@Public`), in order:
 1. `<slug>.<BASE_DOMAIN>` → a `kind = 'firm'` tenant only → that firm's effective brand and slug.
 2. An `active` `purpose = 'app'` `tenant_domains` row → if the owner is a firm, its effective brand and slug; if a
    partner, **the partner's brand projection with no slug, no id and no vertical** (`matchedBy: 'partner_domain'`).
@@ -1151,7 +1169,7 @@ support/terms/privacy/help URLs, `poweredBy`, `matchedBy`, and a slug for firms)
 
 **Sign-in on a partner host is limited to that partner's firms.** `POST /auth/login` reads the request's `Origin`
 (never a body field). When it names an active partner `app` host, a user whose tenant is not a firm of that partner
-(nor the partner itself) gets the same generic 401 as a wrong password, and an audit entry is written in the
+(partner staff included; they use the console host, D13.6) gets the same generic 401 as a wrong password, and an audit entry is written in the
 user's own tenant. Hosts not in `tenant_domains` (`APP_URL`, the Render hosts) accept any user, as today; requests
 with no `Origin` are not host-limited (R28).
 
@@ -1159,11 +1177,12 @@ with no `Origin` are not host-limited (R28).
 `active` `app` row, read by a named `runAsSystem` operation, cached in process for 60 seconds and refreshed in that
 process on activation or suspension. Render runs one instance; a second instance needs shared invalidation (§5).
 
-**D12.7 — Mail sender and links.** Mail to a member or client of firm F under partner P is sent `From:
-"<F's effective emailDisplayName>" <<local part>@<P's active mail domain>>` `[NEEDS DATA: the local part, Q18]`,
+**D12.7 — Mail sender and links.** *(A5: the sender name is the partner's and the first address is Qognition's,
+D13.5, which governs until P's own mail domain is active.)* Mail to a member or client of firm F under partner P is
+sent `From: "<P's effective emailDisplayName>" <<local part>@<P's active mail domain>>` `[NEEDS DATA: the local part, Q18]`,
 with `Reply-To:` F's profile email when set (ADR 0035 S1). With no active `mail` row for P, today's behaviour
 holds: `RESEND_FROM` with the display name (`mail-brand.ts`). **Links** use the recipient tenant's effective app
-host: F's own active `app` row, else P's, else `APP_URL`, so an invitation lands where its recipient will sign in.
+host: P's active `app` row, else `APP_URL` (A5: no firm host, D13.6), so an invitation lands where its recipient will sign in.
 Suppressions and complaints are recorded per sending domain and per tenant; **a complaint against P's domain never
 suppresses another partner's mail**. One provider account still shares account-level reputation across partners;
 that residual is Q18's. Partner-staff and Meru-admin mail stays on the platform sender.
@@ -1214,6 +1233,222 @@ host name can fetch.
 **D12.10 — Left to ADR 0031 (§9):** any token beyond the two colours and the font; contrast rules; dark mode; mail
 HTML layout; PDF letterhead (plan 2.8); TLS automation; bounce and complaint processing; the "Powered by" wording.
 0031 may add brand columns only additively, and may not shorten D12.1's "never in the brand" list.
+
+### D13 (A5) — Owen's gate, 2026-12-17: the contracts his failing specs need
+
+Owen gated this ADR **FIX, not BLOCK**, with ten items and fifteen `it.todo` questions in
+`src/iam/partner-release-a-hierarchy.spec.ts`, `src/partners/partner-routes-matrix.spec.ts` and
+`src/partners/partner-grant-access.spec.ts`. Each answer below is written so it can become an assertion. Where an
+earlier section disagrees, this section wins and the earlier text carries a pointer here. §13 maps each item and
+each `it.todo` to its answer.
+
+**D13.1 — A partner's countries are a column on `tenants`.** There is no partners table (D1), so ADR 0037's
+"partners row" is this column.
+
+| | Rule |
+|---|---|
+| Column | `tenants."allowedCountries" text[] NOT NULL DEFAULT '{}'`, added by M1 |
+| Checks | `CHECK (kind = 'partner' OR "allowedCountries" = '{}')`; `CHECK (array_to_string("allowedCountries", ',') ~ '^([A-Z]{2}(,[A-Z]{2})*)?$')` |
+| Meaning | the countries the partner agreement covers. **Empty means the partner may create no firm** (fails closed) |
+| M1's backfill | each house partner gets the countries of the active country overlays of its vertical, **read from `config_packs` when M1 runs**, never written into the migration `[UNVERIFIED: the active overlay rows on production at run time; M1 logs the list it wrote]` |
+| Who writes it | **a Meru admin only.** `POST /platform/partners` gains a required, non-empty `allowedCountries`; new `PATCH /platform/partners/:id/countries {allowedCountries}` (`platform_admin`, `NoImpersonationGuard`, `runAsGod`, CRITICAL audit naming the old and new lists) |
+| Database rule | `app.enforce_tenant_hierarchy()` gains **rule 7: `allowedCountries` changes only when `app.rls_bypassed()`**. A partner or firm session cannot change it, whatever the app does |
+| Partner login | **M2 adds `GRANT SELECT ("allowedCountries") ON tenants TO meru_partner`.** W3's column list for `tenants` gains it; W3 still does not grant `settings`. Row visibility is C27's restrictive `tenants` policy for the partner login. Firms' rows always hold `{}`, so nothing leaks through them |
+| Removing a country | stops new firms in that country; existing firms and their pins are untouched |
+
+**`POST /partner/firms` body becomes `{name, slug, plan, country, firmAdminEmail}`.** `country` is required, two
+upper-case letters. `PartnerProvisioningGateway.createFirm(principal, dto)` checks, in this order, before opening
+its transaction:
+1. `country` is in the caller's `allowedCountries`, read through G1 (`PartnerDirectoryService.allowedCountries(principal)`,
+   partner pool, binding row 7). Otherwise **403 `MER-TENANT-0017` `TENANT_COUNTRY_NOT_IN_AGREEMENT`**
+   ("This country is not in your agreement"). Proposed: next free after `MER-TENANT-0016`, by grep of
+   `src/common/types.ts` on 2026-12-17; re-grep before taking it. It is **not** `MER-AUTH-0009`, as 0037 first
+   said: the caller's role is fine; the agreement is what refuses.
+2. An active overlay exists for (the partner's vertical, `country`). Otherwise 400 `MER-VAL-0006`, listing the
+   countries that have one, exactly as ADR 0037 D1.
+
+**G2's one transaction (step 2), for `createFirm`:** the `tenants` insert (`kind = 'firm'`, `partnerId` = the
+principal's partner, id generated by G2), the `tenant_config_pins` insert for the overlay, the derived `country:XX`
+entry in `settings.modules`, the first firm-admin invitation and its outbox mail row. One query runner, one
+transaction. Any failure rolls back all of it, and the outcome entry records `rolled_back` with the error code.
+**Spec:** make the pin insert throw inside `createFirm`; assert no tenant row, no invitation and an outcome entry
+`rolled_back`.
+
+**Residual, accepted:** check 1 reads the list before the transaction. A Meru admin removing a country at that same
+moment can let one firm through. That is a contract race visible in both audit logs and repaired by a re-pin; no
+tenant boundary is crossed.
+
+**`GET /partner/countries`:** roles `partner_superadmin`, `partner_admin` (the two that may create firms);
+`partner_support` gets 403 `MER-AUTH-0009`. Returns `[{country, packCode, name}]`, the intersection of
+`allowedCountries` and the active overlays of the partner's vertical. G1, partner pool.
+
+**Other routes that create firms.** From B2 (when `PATCH /platform/partners/:id/countries` exists), `POST /tenants`
+applies check 1 to whichever partner it resolves to, house partners included (same 403); a Meru admin changes the
+agreement first and never overrides it. Before B2 it applies only ADR 0037's overlay check, so a country overlay
+added after M1 cannot be locked out of the operator path by a list nobody can yet edit. Signup invites gain `allowedCountry`
+(0037 D1), which must be in the invite's partner's list when minted.
+
+**D13.2 — A partner on a firm route is 404; a dead grant is 404; the exception filter writes refusals.**
+
+| Case | Status and code | Who answers |
+|---|---|---|
+| **Row 4.** A partner principal on any route that names no partner role and is not one of D7's seven self-service handlers, with no grant | **404 `MER-RES-0001`**, the same status, code and message the route gives for an unknown id. Routes without an id answer the same 404 | `PartnerPrincipalGuard`, before any id is read |
+| Row 3. A firm user, client or Meru admin on `/partner/*` | 403 `MER-AUTH-0009` (unchanged) | `@Roles` |
+| **Row 13a.** Grant token past its lifetime | 401 `MER-AUTH-0002` | `JwtStrategy`. The lifetime is at most `expiresAt − now` (D5), so this is how an expired grant normally appears |
+| **Row 13b.** Grant revoked, expired by the sweep, or grantee account changed (W4), token still within its lifetime | **404 `MER-RES-0001`** on every route; nothing is read | `TenantBindingInterceptor`, mapping an `app.assert_live_grant()` failure |
+| Row 13c. G's token naming a record of F1b | 404 `MER-RES-0001` | RLS: the token's tenant is F1, so an F1b id is an unknown id |
+
+**Why row 4 is 404 and not 403.** The guard reads no id, so a 403 would disclose nothing. The reason is uniformity:
+one answer for every caller who may not see a firm's records, so the console and the tests never need to tell
+"needs a grant" from "does not exist". It is recorded so nobody "corrects" it back. `[UNVERIFIED: whether an
+unmatched path and an unknown id give byte-identical bodies today; the spec compares the two.]` The console learns
+why a grant stopped working from `GET /partner/access-grants` on the grantee's own partner session, not from the
+404.
+
+**Who writes `access_grant.refused`.** The global exception filter (`src/core/filters/http-exception.filter.ts`),
+because it is the only component that sees refusals from guards, interceptors and handlers alike. When
+`request.user.impersonatedBy?.grantId` is set and the status is 4xx, it writes `access_grant.refused` (D5's fields)
+through `auditChannel` bound to the firm (`request.user.tenantId`) **before** writing the response. If that write
+fails it sends **503 `MER-SRV-0002`** instead and discards the refusal body. The JWT strategy's 401 is not
+recorded: it is thrown before any verified grant exists, and an unverified token names nobody worth recording.
+`GrantAuditInterceptor` keeps `used` and `result`; the filter is the one writer of `refused`.
+
+**D13.3 — Where the grant sits on the request.**
+
+| Phase | Field | Only writer | Read by |
+|---|---|---|---|
+| Guards (before the binding) | `request.user.impersonatedBy.grantId`, `.operatorKind`, and `request.user.readOnly` | `JwtStrategy.validate`, from the signed `gid`, `imp` and `ro` claims | `ImpersonationReadOnlyGuard`, the `@NotUnderGrant()` guard, `PartnerPrincipalGuard`, the exception filter |
+| After guards | `TenantStore.grant` (`id`, `scopes`, `expiresAt`, `subjectUserId`, `granteeUserId`), re-read from the grant row on the grant pool after `app.assert_live_grant()` | `TenantBindingInterceptor` (D3) | `GrantAuditInterceptor`, `StorageService.signedReadUrl` (refuses when set), the `documents` scope check |
+
+If `TenantStore.grant.id` differs from the token's `grantId`, the binding refuses with 401 `MER-AUTH-0003`. Scopes
+are always read from `TenantStore.grant`, never from the token, because the row is the authority. **Owen's specs
+that read `request.user.gid` change to `request.user.impersonatedBy.grantId`.**
+
+**D13.4 — One count shape; nothing about firm users in the partner's log.**
+- **Counts are `{ staff: number, clients: number }` everywhere**: `firm_usage_snapshots."userCounts"`, the partner's
+  firm detail, and the operator's tenant list. Definitions are ADR 0036 D6's: `clients` hold only `client`; `staff`
+  hold any of `firm_admin`, `staff` or a practice role; a user holding neither is in neither. Counted over users with
+  status `active` or `invited`. What a seat is stays ADR 0032's; it may add keys, never names.
+- **What is mirrored to the partner's log (D5 lifecycle events):** event, grant id, firm id and name, the grantee
+  (the partner's own staff), the subject's **role**, scopes, status and timestamps. **Never** a firm user's name,
+  email, IP or user agent, and never `approverDomainMatchesGrantee`. G2's intent and outcome entries in the partner's
+  log carry firm id, operation, outcome and `firstAdminDomainMatchesPartner`, never the first admin's address.
+  `access_grant.used`, `result` and `refused` are firm-only. A spec asserts the mirror writer's field list.
+
+**D13.5 — Mail sender: the partner's name on a Qognition address (replaces D12.7's first sentence).**
+- **Address:** the configured platform sender, `RESEND_FROM`, which the code already reads and to which
+  `mail-brand.ts` already applies a display name. It must be on a Qognition-owned domain verified with the provider.
+  `[NEEDS DATA: which Qognition domain is owned and verified]` No code names a domain.
+- **Display name, for mail to firm F's users under partner P:** P's effective `emailDisplayName`, else P's
+  `displayName`. F's own value applies only if P put `emailDisplayName` in `firmOverridable`. **D12.1's default
+  `firmOverridable` for a new partner drops `emailDisplayName`**, so by default the partner's name is the sender name.
+- **The house partner keeps today's behaviour:** M5 seeds its `firmOverridable` with `emailDisplayName` and copies
+  each firm's `emailFromName`, so existing firms send under the same name as now.
+- **Later:** once P's own `mail` domain (D12.4) is verified and activated, only the address changes. The name rule
+  stays.
+- Partner-staff and Meru-admin mail: platform address and platform name. Links: P's active `app` host, else
+  `APP_URL` (no firm host exists, D13.6).
+
+**D13.6 — One partner domain; the user's account identifies the firm.**
+- **No per-firm host for now.** `app.enforce_domain_claim()` refuses any `tenant_domains` insert for a
+  `kind = 'firm'` tenant. `domains` stays on the overridable list in code but the trigger refuses it; reopening
+  firm hosts is a later amendment.
+- **D12.5 step 1, the slug subdomain:** the code exists today and Release A filters it to firms (§7 row 22), but it
+  is not a supported sign-in host: no wildcard DNS, no link is ever built to it, and `BASE_DOMAIN` is not in
+  `render.yaml` `[UNVERIFIED: not set in the Render dashboard either; Jonas checks]`.
+- **Sign-in on the partner's `app` host:** the user types email and password. Login finds the user by email and the
+  firm is that user row's `tenantId`. No firm picker, no slug field. The host limit (D12.5) still applies: the user's
+  tenant must be a firm of that partner, else the generic 401. Partner staff do not sign in there.
+- **One email in two firms.** It cannot be two accounts by design (D9, unique index on `users.email`), **except by
+  letter case**: the index is case-sensitive and `validateUser` matches `where: { email }` exactly, so `A@x.com` in
+  one firm and `a@x.com` in another are two accounts today. **Decision:** Release A2 adds a unique index on
+  `lower(email)` and login and invitation match on `lower(email)`. Precondition: no two users share `lower(email)`,
+  else the migration refuses naming the count `[NEEDS DATA: that count on production]`; the operator resolves each
+  pair by hand. A person who really works for two firms uses two addresses (D9).
+- **Brand on the product app:** before login, the partner's projection (D12.5 step 2); after login, the firm's
+  effective brand (partner, then the firm's overrides within bounds).
+- **The partner console:** `tenant_domains.purpose` gains `'console'`, partner and platform rows only, at most one
+  live per partner. Before login on that host, the partner's projection (`matchedBy: 'partner_console'`); sign-in
+  there accepts only users of that partner tenant, else the generic 401. After login, the partner's own brand row,
+  read on the partner pool (binding row 7). **Until the partner's console host is active**, the console runs on a
+  platform-owned host `[NEEDS DATA: which]`: neutral platform brand before login, the partner's brand after.
+- Limits (Q21, replaced): a partner holds at most one live `app`, one live `mail` and one live `console` host; a firm
+  holds none.
+
+**D13.7 — `POST /tenants` keeps working: `partnerId` is optional.** Absent, it resolves to the house partner of
+the body's `vertical`. If that vertical has no house partner: 400 `MER-VAL-0002` ("partnerId is required: this
+vertical has no house partner"). A `partnerId` that is not a `kind = 'partner'` row, or is a partner of another
+vertical: 400 `MER-VAL-0001` (trigger rules 1 and 5 back it). Same rule as `POST /tenants/invitations`. Today's
+dashboard sends no `partnerId` and keeps working. **Owen's case "POST /tenants without partnerId is a 400" becomes
+"resolves to the house partner of its vertical".**
+
+**D13.8 — ADR 0037's country-pack state is for firms only.** States `pinned`, `none` and `missing` are defined only
+for `kind = 'firm'`. Partner and platform tenants have no state: `countryPack: null` in the tenant list, absent from
+`GET /platform/country-packs/preview` (the route as built, `platform.controller.ts:72`), not counted by
+`/health/capabilities`, and never refused by `CountryPackGuard`. Before M1 there is no `kind`, so every tenant is a
+firm, which is today's behaviour; Release A adds the `kind = 'firm'` filter to `src/tenant/services/country-pack.ts`
+in the same change as M1, so the house partner is never listed as `missing`.
+
+**D13.9 — M1's name and its precondition SQL.** `1757600000000` is `AddTenantConfigPinUnique` (ADR 0037 M-0037a,
+on disk). §6's fixed timestamps are withdrawn: each migration takes the next free timestamp above the newest file in
+`src/migrations/` when its release is built, in ship order (C, A, A2, B0, B1, B2). M1 is
+`<timestamp>-AddTenantKindAndPartner`. Its C25 precondition, run first inside `up()`'s transaction (`users.roles` is
+a TypeORM `simple-array`, comma-separated text):
+
+```sql
+-- P1: how many tenants hold a platform_admin. Must be exactly 1.
+SELECT count(DISTINCT "tenantId") AS n FROM users
+WHERE 'platform_admin' = ANY (string_to_array(roles, ','));
+
+-- P2: every other role held in that tenant. Must return no rows.
+WITH pt AS (SELECT DISTINCT "tenantId" FROM users
+            WHERE 'platform_admin' = ANY (string_to_array(roles, ',')))
+SELECT coalesce(nullif(r.role, ''), '(none)') AS role, count(DISTINCT u.id) AS users
+FROM users u JOIN pt ON pt."tenantId" = u."tenantId"
+LEFT JOIN LATERAL unnest(string_to_array(u.roles, ',')) AS r(role) ON true
+WHERE r.role IS DISTINCT FROM 'platform_admin'
+GROUP BY 1;
+```
+
+On P2 rows, `up()` raises "M1 refused: the platform_admin tenant also holds users with other roles: staff=2,
+client=5. Resolve Q2 first." Role names and counts only, never a name or email. **Row 66's spec** seeds a tenant with
+one `platform_admin` and one `staff` and asserts that message and that no DDL ran.
+
+**D13.10 — B0: what makes a session MFA-verified.** Anton reviews this; until he does it is Kyle's proposal.
+- **The record:** `sessions."mfaVerifiedAt" timestamptz NULL`, migration `AddSessionMfaVerifiedAt` (Release B0).
+  `down()` drops the column; nothing else reads it.
+- **Only writer:** `IamService.issueSession`, setting `now()` when called from `verifyMfaLogin` (the second login leg)
+  and nowhere else. A password-only login, a SAML login and enrolment (`verifyMfaSetup`) leave it null: **after
+  enrolling, the user signs in again** to get a verified session. A refresh copies the value from the session it
+  rotates, so a verified session stays verified for its own lifetime and no longer.
+- **On the token:** `issueSession` signs `amr: ["pwd","otp"]` when the column is set and `amr: ["pwd"]` otherwise.
+  `JwtStrategy.validate` maps it to `request.user.mfaVerified` (boolean). Grant and impersonation tokens carry no
+  `amr` and are never MFA-verified.
+- **The guard:** `MfaVerifiedGuard`, applied with `@RequiresMfa()` at class level on every controller under
+  `partner/`, and on `POST /partner/access-grants/:id/session` and its `/platform/` twin. Refusal: **403
+  `MER-AUTH-0004` `AUTH_MFA_REQUIRED`**, which exists in `src/common/types.ts` and is used nowhere today. **The
+  proposed `MER-AUTH-0020` (D5) is withdrawn.** The seven self-service handlers (D7) are outside `partner/` and do
+  not carry it.
+- **Turning MFA off** (`POST /auth/mfa/disable`, not open to partner roles) revokes the user's other sessions, so no
+  `amr: otp` session outlives the factor. Residual: an access token already issued lives out its hour; the session
+  check (60 s) ends it once the session is revoked.
+- **Spec:** every `@Controller` path starting `partner` carries `@RequiresMfa()`; a token with `amr: ["pwd"]` on
+  `GET /partner/firms` is 403 `MER-AUTH-0004`.
+
+**D13.11 — Names the specs can call.** G1: `PartnerDirectoryService.listFirms(principal)`,
+`.getFirm(principal, firmId)` (null for a foreign **or** unknown id; the controller answers both with the same 404
+`MER-RES-0001`), `.allowedCountries(principal)`. G2: `PartnerProvisioningGateway.createFirm(principal, dto)`,
+`.resendFirstAdminInvite(principal, firmId)`, `.suspendFirm(principal, firmId)`, `.resumeFirm(principal, firmId)`.
+Rows 1 and 2 are proven in the database (`rls:verify` with a second partner on `meru-dev`, and `cross-partner.sh`);
+the service-level case calls `listFirms` and `getFirm` with P1's principal against a stubbed partner pool.
+
+**D13.12 — Build order, confirmed with three corrections.** Owen's order holds: **C (M4) → A (M1, house-partner
+default) → A2 (brand and domains) → B0 (MFA) → B1 (spike, then M2) → B2 (M3, cross-partner suite).** Each ships alone
+to production, with its rollback in §6A. Corrections: (1) M1 also carries `allowedCountries` and its rule 7, and
+Release A carries D13.7 and D13.8; (2) A2 also carries the `lower(email)` index (D13.6), and the `'console'` purpose;
+(3) B0 now has a migration (D13.10), so its rollback is code, then `AddSessionMfaVerifiedAt` `down()`.
+`POST /partner/firms` with `country`, `GET /partner/countries` and `PATCH /platform/partners/:id/countries` ship in
+B2 with the rest of D6; `allowedCountries` is set on house partners by M1 in A and read by nothing until B2.
 
 ---
 
@@ -1345,14 +1580,16 @@ idempotent**, because `MigrateService` replays M1–M3 on an empty database.
 
 | Migration | Release | Forward | Down | Down refuses when |
 |---|---|---|---|---|
-| **M1 `1757600000000-AddTenantKindAndPartner`** | A | `kind`, `partnerId`, CHECK, FK, index, single-platform index; **`app.current_partner_id()`, `app.current_user_id()` (C24)**; `app.enforce_tenant_hierarchy()` and trigger; family-only `app.enforce_user_roles()` and trigger; house partners per vertical (fixed ids); platform tenant marked; every other tenant's `partnerId` set; `tenant_signup_invites."partnerId"`. **On a database with no tenants:** schema objects only. **Preconditions, checked first, each refusing (C25, C26):** `1757400000000` and `1757500000000` are both in `migrations` (true on production today, §1.6), so a Release A run can never apply Wave 0 at the same time; exactly one tenant holds `platform_admin` users and **every user in it holds only `platform_admin`**, otherwise it refuses naming the count by role; each house-partner slug is free. **"Fails safe" means:** `up()` runs in one transaction and raises before its first change, so the schema and data are unchanged, nothing is recorded in `migrations`, and the message names what to fix | drops everything it added; deletes the house partners by fixed id | any partner other than a house partner exists; any firm's `partnerId` is not a house partner; `firm_access_grants` exists; **any house partner has users or audit rows (it refuses with an explanation rather than failing on the foreign key)** |
-| **M2 `1757700000000-AddPartnerLogin`** | B1 | `meru_ctx_owner` (`BYPASSRLS` if Neon allows, else the C30 fallback with its two-table policies) and `meru_partner` (`NOLOGIN` until provisioned; no password in the file; no membership with `meru_app`); schema `meru_crypto` with pgcrypto (C30), `USAGE` to `meru_ctx_owner` only; `REVOKE TEMPORARY ON DATABASE` and `CREATE ON SCHEMA public, app` from `PUBLIC`, `meru_partner` and `meru_ctx_owner`; `app.context_hmac_keys` per C28 c (no row; `SELECT` to `meru_ctx_owner` only); `app.verified_ctx()` (`BEGIN ATOMIC`, grammar and expiry per C28 a–b); `meru_partner`'s `SELECT` grants, one statement per table; W2 policies `TO meru_partner`; partner W6 restrictive policies on `users`, `sessions`, `audit_logs` **and `tenants`** (C27); redefined `app.rls_bypassed()` (W5); full `app.enforce_user_roles()` | restore `app.rls_bypassed()` to `1753500000000:88-93`; drop policies, `verified_ctx`, the key table, M1's family-only trigger function restored; `DROP OWNED BY` / `DROP ROLE`; re-grant `TEMPORARY` and `CREATE` to `PUBLIC` only as they were before (recorded by the migration from the catalogue) | — (unset `DATABASE_PARTNER_URL` and roll code back first) |
-| **M3 `1757800000000-AddGrantLoginAndFirmAccess`** | B2 | `meru_grant_reader` (as above, plus the `TEMP`/`CREATE` revokes); its grants per W3, one statement per table; `firm_usage_snapshots`, `firm_access_grants`, `firm_admin_change_events` with ENABLE + FORCE and explicit `tenant_isolation`; W2's `TO meru_partner` policies **and C27's restrictive `TO meru_partner` policies** on `firm_usage_snapshots` and `firm_access_grants` (reading the verified context), and `meru_partner`'s `SELECT` on both; `users."securityStampAt"` and trigger; firm-admin change trigger; `app.enforce_grant_state()` and CHECKs; `app.grant_is_live()`, `app.grantee_is_current()` (hardened); `app.assert_live_grant()` (invoker); grant W6 policies; `EXECUTE` grants per W7 | drop the three tables, triggers, functions, policies, column and role. Grant, usage and change-event history is lost; **the audit log keeps every grant event, granted read and admin change** | — (unset `DATABASE_GRANT_URL` and roll code back first) |
+| **M1 `<ts>-AddTenantKindAndPartner`** *(A5: `1757600000000` is `AddTenantConfigPinUnique`; D13.9)* | A | `kind`, `partnerId`, **`allowedCountries` with its CHECKs, rule 7 and the house partners' lists from active overlays (D13.1)**, CHECK, FK, index, single-platform index; **`app.current_partner_id()`, `app.current_user_id()` (C24)**; `app.enforce_tenant_hierarchy()` and trigger; family-only `app.enforce_user_roles()` and trigger; house partners per vertical (fixed ids); platform tenant marked; every other tenant's `partnerId` set; `tenant_signup_invites."partnerId"`. **On a database with no tenants:** schema objects only. **Preconditions, checked first, each refusing (C25, C26):** `1757400000000` and `1757500000000` are both in `migrations` (true on production today, §1.6), so a Release A run can never apply Wave 0 at the same time; exactly one tenant holds `platform_admin` users and **every user in it holds only `platform_admin`**, otherwise it refuses naming the count by role; each house-partner slug is free. **"Fails safe" means:** `up()` runs in one transaction and raises before its first change, so the schema and data are unchanged, nothing is recorded in `migrations`, and the message names what to fix | drops everything it added; deletes the house partners by fixed id | any partner other than a house partner exists; any firm's `partnerId` is not a house partner; `firm_access_grants` exists; **any house partner has users or audit rows (it refuses with an explanation rather than failing on the foreign key)** |
+| **M2 `<ts>-AddPartnerLogin`** | B1 | `meru_ctx_owner` (`BYPASSRLS` if Neon allows, else the C30 fallback with its two-table policies) and `meru_partner` (`NOLOGIN` until provisioned; no password in the file; no membership with `meru_app`); schema `meru_crypto` with pgcrypto (C30), `USAGE` to `meru_ctx_owner` only; `REVOKE TEMPORARY ON DATABASE` and `CREATE ON SCHEMA public, app` from `PUBLIC`, `meru_partner` and `meru_ctx_owner`; `app.context_hmac_keys` per C28 c (no row; `SELECT` to `meru_ctx_owner` only); `app.verified_ctx()` (`BEGIN ATOMIC`, grammar and expiry per C28 a–b); `meru_partner`'s `SELECT` grants, one statement per table, *(A5)* including `SELECT ("allowedCountries") ON tenants`; W2 policies `TO meru_partner`; partner W6 restrictive policies on `users`, `sessions`, `audit_logs` **and `tenants`** (C27); redefined `app.rls_bypassed()` (W5); full `app.enforce_user_roles()` | restore `app.rls_bypassed()` to `1753500000000:88-93`; drop policies, `verified_ctx`, the key table, M1's family-only trigger function restored; `DROP OWNED BY` / `DROP ROLE`; re-grant `TEMPORARY` and `CREATE` to `PUBLIC` only as they were before (recorded by the migration from the catalogue) | — (unset `DATABASE_PARTNER_URL` and roll code back first) |
+| **M3 `<ts>-AddGrantLoginAndFirmAccess`** | B2 | `meru_grant_reader` (as above, plus the `TEMP`/`CREATE` revokes); its grants per W3, one statement per table; `firm_usage_snapshots`, `firm_access_grants`, `firm_admin_change_events` with ENABLE + FORCE and explicit `tenant_isolation`; W2's `TO meru_partner` policies **and C27's restrictive `TO meru_partner` policies** on `firm_usage_snapshots` and `firm_access_grants` (reading the verified context), and `meru_partner`'s `SELECT` on both; `users."securityStampAt"` and trigger; firm-admin change trigger; `app.enforce_grant_state()` and CHECKs; `app.grant_is_live()`, `app.grantee_is_current()` (hardened); `app.assert_live_grant()` (invoker); grant W6 policies; `EXECUTE` grants per W7 | drop the three tables, triggers, functions, policies, column and role. Grant, usage and change-event history is lost; **the audit log keeps every grant event, granted read and admin change** | — (unset `DATABASE_GRANT_URL` and roll code back first) |
 | **M4 `RenameLeadIntakeReferredBy`** *(renamed A4)* | C | `lead_intake_keys."defaultPartner"` → `"defaultReferredBy"`; `lead_intake_submissions."partner"` → `"referredBy"` | renames back | — (code that reads the new names rolled back first) |
+| *(A5)* **`AddSessionMfaVerifiedAt`** | B0 | `sessions."mfaVerifiedAt" timestamptz NULL` (D13.10) | drops the column | — (code rolled back first; sessions then read as not verified) |
+| *(A5)* **`AddUsersEmailLowerUnique`** | A2 | unique index on `lower(email)`. **Precondition, refusing:** no two users share `lower(email)`; the message gives the count only (D13.6) | drops the index | never |
 | **M5 `AddTenantBrandsAndDomains`** *(A4)* | A2 | `brand_assets`, `tenant_brands`, `tenant_domains`, each ENABLE + FORCE with explicit `tenant_isolation`; `brand_parent_read`, `domain_parent_read`; the partial unique index; `app.enforce_brand_bounds()`, `app.enforce_domain_claim()` and their triggers; `GRANT SELECT, INSERT, UPDATE` to `meru_app` on all three (no `DELETE`: assets and domains are revoked, never deleted); **a copy** of each tenant's `settings.branding` (`colors`, `displayName`, `faviconUrl` and `logo` as `legacyLogoUrl`) and `settings.notifications.emailFromName` into a `tenant_brands` row; the house partner's row seeded; every non-empty `settings.branding.customDomain` copied as a `pending` claim. **`settings` is not modified.** Preconditions, refusing: M1 applied | drops the three tables, policies, functions and triggers | never refuses; **loses every brand edit, uploaded asset row and domain claim made after M5** (asset bytes stay in storage, orphaned under `tenants/<id>/brand/`). Pre-M5 brand data is intact in `settings`. **After any partner host is `active`, roll back by suspending hosts first; after Step D, forward-fix only** |
 
-**Timestamps (A4).** The proposals above are replaced: each migration takes its timestamp **when its release is
-built, in the order releases actually ship** (expected 0, C, A, A2, B1, B2), so the file order on disk matches the
+**Timestamps (A4, confirmed A5).** The proposals above are replaced, and M1's `1757600000000` is taken (D13.9): each migration takes its timestamp **when its release is
+built, in the order releases actually ship** (expected 0, C, A, A2, B0, B1, B2), so the file order on disk matches the
 order production applied them. `[UNVERIFIED: whether TypeORM's migration:run applies a pending migration whose
 timestamp is older than the newest applied one; do not find out in production.]`
 
@@ -1463,9 +1700,9 @@ is always in the reverse order: code first, then the migration's `down()`.
 |---|---|---|---|---|---|---|---|
 | 1 | 0 | none | none | already in the working tree on `phase2/hardening-1`: `DocIntelEngine` duplicate check removed (`doc-intel.engine.ts`, `doc-intel-cross-tenant.spec.ts`), the `inviteUser` message (`invite-cross-tenant-oracle.spec.ts`). Get them gated and committed, one concern per commit | none | Wave 0 committed and gated (plan 0.1) | revert the commit |
 | 2 | C | M4 (column renames) | `LeadIntakeKey.defaultReferredBy`, `LeadIntakeSubmission.referredBy` | `LeadIntakeService` writes `intakeReferredBy`; DTOs accept `referredBy` and the `partner` alias | `POST /intake/leads`, `POST /intake/keys`, `PATCH /intake/keys/:id` (shapes only) | none | code, then M4 `down()`. The pack label change ships separately; a pack cannot go back a version, so its rollback is a further version restoring the old key |
-| 3 | A | M1 | `Tenant.kind`, `Tenant.partnerId`, `TenantSignupInvite.partnerId`; `ALL_MIGRATIONS`, `ALL_ENTITIES`, `MigrateService.rlsMigrations` | `scripts/seed-demo.js` (platform tenant, house partner); `resolveByHost` slug path filters `kind = 'firm'` | `POST /tenants` and `POST /tenants/invitations` gain `partnerId`; `GET /tenants`, `/platform/stats` report `kind`, `partnerId` | Q1 names; Q2 read on production; `meru-dev` rehearsal | code, then M1 `down()` (refuses once a non-house partner exists, §6) |
-| 4 | A2 | M5 | `TenantBrand`, `BrandAsset`, `TenantDomain`; registrations as row 3 | `BrandResolutionService.effectiveFor`; `BrandAssetService` (magic-byte check, `StorageService` only); `DomainClaimService` (hostname rules, token, DNS verify); CORS reader; `MailService` sender and link host per recipient; login `Origin` check | `GET /tenants/resolve` (rewritten); `GET`/`PUT /tenant/branding` (DTO additive; free URLs refused); `POST /tenant/brand/assets`; `GET /brand-assets/:id`; `GET`/`POST /tenant/domains`, `POST /tenant/domains/:id/verify`; `PUT /platform/tenants/:id/brand`, `POST /platform/tenants/:id/brand/assets`, `POST /platform/tenants/:id/domains`, `POST /platform/domains/:id/activate`, `/suspend`; job `domain-reverify` | row 3 live; Anton's re-review of D12; GovX settings page checked against a GRC tenant | suspend active hosts; code; M5 `down()` (§6) |
-| 5 | B0 | none expected (Anton's design decides) | — | MFA-verified-session guard for every principal that can mint a grant or reach `/partner/*` | — | Anton's design | code |
+| 3 | A | M1 | `Tenant.kind`, `Tenant.partnerId`, `TenantSignupInvite.partnerId`; `ALL_MIGRATIONS`, `ALL_ENTITIES`, `MigrateService.rlsMigrations` | `scripts/seed-demo.js` (platform tenant, house partner); `resolveByHost` slug path filters `kind = 'firm'`; *(A5)* `country-pack.ts` states for `kind = 'firm'` only (D13.8) | `POST /tenants` and `POST /tenants/invitations` gain **optional** `partnerId`, defaulting to the house partner (D13.7); `GET /tenants`, `/platform/stats` report `kind`, `partnerId` | Q1 names; Q2 read on production; `meru-dev` rehearsal | code, then M1 `down()` (refuses once a non-house partner exists, §6) |
+| 4 | A2 | M5 | `TenantBrand`, `BrandAsset`, `TenantDomain`; registrations as row 3 | `BrandResolutionService.effectiveFor`; `BrandAssetService` (magic-byte check, `StorageService` only); `DomainClaimService` (hostname rules, token, DNS verify); CORS reader; `MailService` sender and link host per recipient; login `Origin` check | `GET /tenants/resolve` (rewritten); `GET`/`PUT /tenant/branding` (DTO additive; free URLs refused); `POST /tenant/brand/assets`; `GET /brand-assets/:id`; `GET`/`POST /tenant/domains`, `POST /tenant/domains/:id/verify`; `PUT /platform/tenants/:id/brand`, `POST /platform/tenants/:id/brand/assets`, `POST /platform/tenants/:id/domains`, `POST /platform/domains/:id/activate`, `/suspend`; job `domain-reverify`; *(A5)* `AddUsersEmailLowerUnique` and login on `lower(email)`; the `'console'` purpose (D13.6); sender name per D13.5 | row 3 live; Anton's re-review of D12; GovX settings page checked against a GRC tenant | suspend active hosts; code; M5 `down()` (§6) |
+| 5 | B0 | *(A5)* `AddSessionMfaVerifiedAt` | `Session.mfaVerifiedAt` | `issueSession` sets it from `verifyMfaLogin` only and signs `amr`; `JwtStrategy` maps `request.user.mfaVerified`; `MfaVerifiedGuard` and `@RequiresMfa()`; MFA disable revokes the user's other sessions (D13.10) | none new (the guard is applied to B2's routes as they land) | Anton reviews D13.10 | code, then the migration's `down()` |
 | 6 | B1 | M2 (now also granting `meru_partner` on the three D12 tables, with W6) | none new | **spike first**: pool selection in `rls.datasource.ts`; `typeorm` pinned and the structural spec; replication refused; binding rows 5, 7, 8, 9; signed `app.ctx`; poisoned-connection destruction; per-pool boot self-test | none (no partner role, no route) | rows 4 and 5 live; Anton confirms C27–C31; Jonas's `meru-dev` checks | unset `DATABASE_PARTNER_URL`; code; M2 `down()` |
 | 7 | B2 | M3 | `FirmUsageSnapshot`, `FirmAccessGrant`, `FirmAdminChangeEvent`, `User.securityStampAt` | `TenantStore` lock and the four channels; `PartnerPrincipalGuard`; `@PartnerSelfService()`; `@NotUnderGrant()`; `GrantAuditInterceptor`; `NoImpersonationGuard` on `/platform/partners/*`; gateways G1–G4 (G4 gains brand, asset and domain operations) | D6's routes; D5's grant routes; `PUT /partner/brand`, `POST /partner/brand/assets`, `GET`/`POST /partner/domains`, `POST /partner/domains/:id/verify`; jobs `firm-usage-snapshot`, `access-grant-expiry`, `firm-admin-change-notify` | row 6 live; B0 live; ADR 0023 D13 built; route-inventory test present | unset `DATABASE_GRANT_URL`; code; M3 `down()` |
 | 8 | W (ADR 0035) | 0035's M6 | 0035 §6 | 0035 §6 | 0035 §6 | row 4 live (brand step); row 3 (firm created by a partner) | 0035 §7 |
@@ -1488,7 +1725,7 @@ says when each row first gates.
 | 1 | B2 | `GET /partner/firms` as P1s, P1a, P1t | P1's firms only |
 | 2 | B2 | `GET /partner/firms/:F2` as P1s | 404 |
 | 3 | B2 | `/partner/*` as F1 admin, F1 staff, F1 client, A | 403 |
-| 4 | B2 | Every firm-record route as P1s with no grant | 403; **DB:** permission denied as `meru_partner` |
+| 4 | B2 | Every firm-record route as P1s with no grant | *(A5)* 404 `MER-RES-0001`, same body as an unknown id (D13.2); **DB:** permission denied as `meru_partner` |
 | 5 | B1 | **DB:** `SELECT settings, "ssoConfig", metadata FROM tenants` as `meru_partner` | permission denied |
 | 6 | B1/B2 | **DB:** on each restricted login, `set_config('app.bypass_rls','on',false)` | `app.rls_bypassed()` false; firm rows invisible |
 | 7 | B2 | Usage snapshots as P1s / P2s / F1 admin | P1 firms / none of P1's / own firm |
@@ -1497,7 +1734,7 @@ says when each row first gates.
 | 10 | B2 | G reads F1 records | 200, subject's scope |
 | 11 | B2 | G sends `POST`, `PATCH`, `DELETE` | 403 `MER-AUTH-0017`; **DB:** write denied |
 | 12 | B2 | G downloads bytes without, then with, `documents` | 403, then 200 streamed |
-| 13 | B2 | G-exp, G-rev, G's token against F1b | refused on the next query |
+| 13 | B2 | G-exp, G-rev, G's token against F1b | refused on the next query. *(A5)* Token past its lifetime: 401 `MER-AUTH-0002`; revoked or expired grant with a live token: 404 `MER-RES-0001`; an F1b id: 404 (D13.2). Each 4xx under a grant writes `access_grant.refused` first |
 | 14 | B2 | Grant read whose before-entry fails | 503, no data |
 | 15 | B2 | F1 admin lists the audit log after G reads | one `used` and one `result` per request; P1 sees the mirror; F2 nothing |
 | 16 | B2 | `POST /partner/firms` with `partnerId: P2` | 400; **DB:** trigger refuses |
@@ -1572,10 +1809,20 @@ says when each row first gates.
 | 85 | A2 | *(A4)* Sign in at P1's host as F1 staff, as F2 staff, as P2 staff; at the platform host as F2 staff | 200; generic 401 and an audit entry in F2's log; generic 401; 200 |
 | 86 | A2 | *(A4)* Upload an SVG, an HTML file renamed `.png`, a 2 MB PNG; fetch `GET /brand-assets/:id` for an asset no brand row references | 400, 400, 413; 404 |
 | 87 | A2 | *(A4)* `PUT /tenant/branding` with `logoUrl` on an outside host; with another tenant's `/brand-assets/` id | 400; 400, **DB:** trigger refuses the foreign asset id |
-| 88 | A2 | *(A4)* Mail to an F1 client when P1's mail domain is active, and when it is not; a complaint recorded against P1's domain | From is P1's domain with F1's display name, then `RESEND_FROM`; links use P1's host; P2's mail unaffected |
+| 88 | A2 | *(A4)* Mail to an F1 client when P1's mail domain is active, and when it is not; a complaint recorded against P1's domain | *(A5)* From is P1's domain with **P1's** display name, then `RESEND_FROM`'s address with P1's display name (D13.5); links use P1's host; P2's mail unaffected |
 | 89 | A2 | *(A4)* Transfer F1 from P1 to P2 (B2 route; in A2 by a platform script on `meru-dev`) | F1's login page and mail switch to P2's brand and host at once; F1's stored overrides re-filtered by P2's bounds |
 | 90 | B1/B2 | *(A4)* **DB:** as `meru_partner` (P1), read `tenant_brands`, `brand_assets`, `tenant_domains` with the context spoofed to P2 and to a house partner's fixed id; read `tenant_domains."verificationTokenHash"` | P1's own rows only; permission denied on the column |
 | 91 | C | *(A4)* `POST /intake/leads` with `referrer` (a URL) and `referredBy` (a person); with only the deprecated `partner` | `intakeReferrer` and `intakeReferredBy` both stored, neither overwrites the other; `partner` lands in `intakeReferredBy` |
+| 92 | A | *(A5)* `POST /tenants` with no `partnerId`, for a vertical with and without a house partner | firm under the house partner; 400 `MER-VAL-0002` (D13.7) |
+| 93 | A | *(A5)* After M1: the tenant list, `GET /platform/country-packs/preview` and `/health/capabilities` | house partner and platform tenant have `countryPack: null`, are not listed and not counted (D13.8) |
+| 94 | A | *(A5)* **DB:** as `meru_app` bound to a firm, then to a partner, `UPDATE tenants SET "allowedCountries"`; a non-empty list on a firm row under bypass | refused by rule 7; refused by the CHECK (D13.1) |
+| 95 | A2 | *(A5)* `AddUsersEmailLowerUnique` on a database holding `A@x.com` and `a@x.com`; login as `A@X.COM` on a clean database after it | refuses with the count, nothing changed; signs in the one account (D13.6) |
+| 96 | A2 | *(A5)* Claim an `app` host as a firm admin | refused by `app.enforce_domain_claim()` (D13.6) |
+| 97 | B0 | *(A5)* `GET /partner/firms` with `amr: ["pwd"]`; after `verifyMfaLogin`; after a refresh of that session; after enrolment without signing in again | 403 `MER-AUTH-0004`; 200; 200; 403 (D13.10) |
+| 98 | B2 | *(A5)* `POST /partner/firms` with a country outside the agreement; with one inside it but with no overlay; with the pin insert made to fail | 403 `MER-TENANT-0017`; 400 `MER-VAL-0006`; no tenant, no invitation, outcome `rolled_back` (D13.1) |
+| 99 | B2 | *(A5)* `GET /partner/countries` as P1s, P1a, P1t | 200, 200, 403 (D13.1) |
+| 100 | B2 | *(A5)* The partner's log after a grant's request, approval, use and revocation, and after `createFirm` | no firm user's name, email, IP or user agent; no first-admin address (D13.4) |
+| 101 | B2 | *(A5)* The audit write for a refusal under a grant fails | 503 `MER-SRV-0002`; the refusal body is not sent (D13.2) |
 
 ---
 
@@ -1602,8 +1849,8 @@ says when each row first gates.
 | Q17 | The `neon_auth` role's attributes and grants, and row counts per `neon_auth` table; whether it belongs on C12's credential register | Jonas `[NEEDS DATA]` |
 | **Q18** *(A4)* | **Sending domain for the first partner:** start on a Meru-owned sending subdomain, or require the partner's own domain verified before Step D? And the From local part. Both are D12.7 `mail` rows; a Meru-owned one needs a domain Meru owns (`meru.com` is not owned, workspace `CLAUDE.md` §4). Separately: accept that one provider account shares reputation across partners, or one provider account per partner | **operator** (plan Decision 4), Jonas, Imogen `[NEEDS DATA]` |
 | **Q19** *(A4)* | "Powered by" on partner-branded screens: `meru` or `none`, and whether it is a contract term | operator, Rafael `[NEEDS DATA]` |
-| **Q20** *(A4)* | The default `firmOverridable` set for a new partner. Proposed: display name, email display name, logo, colours, privacy URL | operator, then each partner |
-| **Q21** *(A4)* | Domain limits in this release (one live app host and one mail host per partner, one app host per firm) and whether firms may have custom hosts at all on day one; Render's custom-domain limit on the plan chosen in plan task 0.4 | operator, Jonas `[NEEDS DATA: Render plan limit]` |
+| **Q20** *(A4)* | The default `firmOverridable` set for a new partner. Proposed: display name, logo, colours, privacy URL (*A5*: email display name removed, because the operator decided the partner's name is the sender, D13.5) | operator, then each partner |
+| **Q21** *(A4)* | *(A5: firm hosts answered by the operator, 2026-12-17: none for now, one partner domain, D13.6.)* Domain limits in this release (one live app, mail and console host per partner); Render's custom-domain limit on the plan chosen in plan task 0.4 | operator, Jonas `[NEEDS DATA: Render plan limit]` |
 
 ---
 
@@ -1738,7 +1985,7 @@ for refusing a non-idle connection (C28 f, row 71), and whether production's exi
 | **0** | **Yes**, once the Wave 0 commit is gated |
 | **C** | **Yes** |
 | **A** | **Yes, to build.** M1 does not run in production until C25 and C26 are in the text (now done) and Q2 is read |
-| **B0** | **Yes**, once Anton's MFA design is delivered |
+| **B0** | **Yes**, once Anton has reviewed D13.10 (A5) |
 | **B1** | **The pool spike: yes, now.** M2, the key and the binding rows only after C27 (`tenants`) and C28–C31 are in the text (now done; Anton to confirm) and the pgcrypto and `BYPASSRLS` rehearsal has passed on `meru-dev` |
 | **B2** | **No**, until B0 and B1 are live and C27, C32 and C33 are in the text (now done; Anton to confirm) |
 
@@ -1765,3 +2012,50 @@ C1–C33 condition; Anton confirms that, and reviews everything marked *(A4)*. O
 
 **Not changed:** D1–D7, D9, W1–W7, C1–C33, Q15's recommendation, the four-level model, the rule that a partner
 never receives a firm credential.
+
+## 13. Fifth amendment (A5) — Kyle, 2026-12-17, after Owen's gate (FIX). Not yet re-gated.
+
+**Owen's ten items:**
+
+| # | Item | Answer |
+|---|---|---|
+| 1 | `allowedCountries` has no home; country on `POST /partner/firms`; G2 pins in its transaction; own error code | `tenants."allowedCountries"`, Meru admin only, rule 7, column grant to `meru_partner` in M2; `country` in the body; pin inside `createFirm`'s transaction; 403 `MER-TENANT-0017` (D13.1) |
+| 2 | Row 4 status; row 13 status; who writes `access_grant.refused` | 404 `MER-RES-0001`; 401 on token expiry, 404 on a dead grant; the global exception filter (D13.2) |
+| 3 | Where the grant sits on the request | `request.user.impersonatedBy.grantId` for guards; `TenantStore.grant` after the binding (D13.3) |
+| 4 | One count shape; nothing about firm users in the partner's log | `{staff, clients}`; mirror field list (D13.4) |
+| 5 | Sender | partner's name, `RESEND_FROM` address on a Qognition domain, domain is configuration (D13.5) |
+| 6 | One partner domain; firm at sign-in; two firms, one email; console brand | no firm hosts; the account's tenant; `lower(email)` unique in A2; `'console'` purpose (D13.6) |
+| 7 | `partnerId` required breaks the dashboard | optional, house-partner default (D13.7) |
+| 8 | House partner read as `missing` | country-pack state for `kind = 'firm'` only (D13.8) |
+| 9 | M1's timestamp is taken | `<ts>`, taken at build time in ship order (D13.9) |
+| 10 | MFA-verified session | `sessions."mfaVerifiedAt"`, `amr`, `MfaVerifiedGuard`, 403 `MER-AUTH-0004` (D13.10) |
+
+**His `it.todo` questions:**
+
+| Spec | Question | Answer |
+|---|---|---|
+| `partner-release-a-hierarchy.spec.ts` | row 66 precondition SQL | D13.9 |
+| same | state of `kind = partner` and `platform` | firms only (D13.8) |
+| same | "POST /tenants without partnerId is a 400" | now resolves to the house partner (D13.7) |
+| `partner-routes-matrix.spec.ts` | roles on `GET /partner/countries` | `partner_superadmin`, `partner_admin` (D13.1) |
+| same | MFA guard and claim | `MfaVerifiedGuard`, `amr` → `request.user.mfaVerified` (D13.10) |
+| same | rows 1 and 2: G1 method | `listFirms`, `getFirm` (D13.11) |
+| same | where `allowedCountries` lives | `tenants` (D13.1) |
+| same | which G2 method creates a firm | `createFirm` (D13.1, D13.11) |
+| same | count shape | `{staff, clients}` (D13.4) |
+| `partner-grant-access.spec.ts` | row 4: 403 or 404 | 404 (D13.2) |
+| same | row 13 status | D13.2's table |
+| same | grant source | D13.3; specs move from `request.user.gid` to `request.user.impersonatedBy.grantId` |
+| same | who writes `refused` | the exception filter (D13.2) |
+| same | `signedReadUrl` under a grant | reads `TenantStore.grant` (D13.3) |
+
+**Changed in place, with pointers to D13:** header; D1 (column, rule 7); D3 (`grant` row); D4; D5 (MFA code, refusal
+writer, mirror); D6 (`POST /platform/partners`, the countries route, `POST /tenants`, `POST /partner/firms`,
+`GET /partner/countries`); D7; D12.1 default; D12.4; D12.5; D12.7; §6 (M1–M3 names, two new migrations, ship order);
+§6A rows 3–5; §7 rows 4, 13, 88 and new rows 92–101; Q20; Q21.
+
+**Withdrawn:** `MER-AUTH-0020` (replaced by the existing `MER-AUTH-0004`); per-firm `app` hosts; the fixed
+timestamps `1757600000000`–`1757800000000`.
+
+**Not changed:** W1–W7, C1–C33, D2, D8, D9, D11's gates, the rule that a partner never receives a firm credential.
+

@@ -547,8 +547,9 @@ export class PaymentGateService {
     const facts = {
       changeId,
       // Flat, for the audit screen's label (dev browser run, 2026-12-17):
-      // the stage whose gate was waived and the record it was waived on.
-      stage: check.fromStage,
+      // the stage whose gate was waived and the record it was waived on: the
+      // step the move PASSED when that refused first, else the stage left.
+      stage: passedStage ?? check.fromStage,
       recordId: check.record?.id ?? null,
       path: check.path,
       fromStage: check.fromStage,
@@ -625,7 +626,7 @@ export class PaymentGateService {
             action: AuditAction.APPROVE,
             severity: AuditSeverity.CRITICAL,
             description:
-              `Payment gate waived by a firm admin at stage '${check.fromStage}' ` +
+              `Payment gate waived by a firm admin at stage '${passedStage ?? check.fromStage}' ` +
               `(${result.reason}): ${override.reason}`,
             context: { event: 'payment_gate.waived', kind: 'payment_gate_override', ...facts },
           }),

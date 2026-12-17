@@ -215,6 +215,21 @@ describe('D2: a move may not pass a gated step whose gate would refuse', () => {
     expect(audit.logEvent.mock.calls[1][0].context.passed).toHaveLength(3);
   });
 
+  // Owen's gate, 2026-12-17: the flat `stage` field (added for the audit
+  // screen's label) named the stage LEFT even when the waived gate was a step
+  // the move passed. It now names the step that refused first.
+  it('a waiver of a passed step labels that step: stage = passedStage, fromStage kept', async () => {
+    const { service, audit } = await gate([]);
+    const record = await service.assertMayMove(
+      check('intake', 'lodged', { actor: FIRM_ADMIN, override: { reason: 'Matter migrated from HubSpot mid-flow' } }),
+    );
+    await record!.applied();
+    for (const call of audit.logEvent.mock.calls) {
+      expect(call[0].context).toMatchObject({ stage: 'signup_payment', passedStage: 'signup_payment', fromStage: 'intake' });
+    }
+    expect(audit.logEvent.mock.calls[1][0].description).toContain("stage 'signup_payment'");
+  });
+
   it('GRC on its shipped pack: no binding, nothing passed, no payments read', async () => {
     const { service, repo } = await gate([], 'ae-grc');
     await expect(

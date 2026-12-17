@@ -1072,7 +1072,7 @@ the God View origin; Anton accepts that window as Qognition-internal.
 **Must not ship in the same release** (ADR 0023 D9's release-separation rule): any `AUTH_NEON_MODE` change or
 federation migration; ADR 0024 D1; ADR 0031 and ADR 0032; the Wave 0 migrations `1757400000000` and
 `1757500000000`; Release 0, B0, A, A2, B1 and B2 with each other. Each runs in production alone first. ADR 0035's
-migration (M6) ships after A2, alone.
+migration (M6) ships alone and, since 0035 A1 (2026-12-18), **does not wait for A or A2**: only S4's D12 form needs A2.
 
 ### D12 (A4) — Brand and domains: one brand row per tenant, firm overrides bounded by the partner and enforced in the database; one domain table with a unique index on live hosts and DNS proof before a host serves anything.
 
@@ -1734,7 +1734,7 @@ is always in the reverse order: code first, then the migration's `down()`.
 | 5 | B0 | *(A5)* `AddSessionMfaVerifiedAt` | `Session.mfaVerifiedAt` | `issueSession` sets it from `verifyMfaLogin` only and signs `amr`; `JwtStrategy` maps `request.user.mfaVerified`; `MfaVerifiedGuard` and `@RequiresMfa()`; MFA disable revokes the user's other sessions (D13.10) | none new (the guard is applied to B2's routes as they land) | Anton reviews D13.10 | code, then the migration's `down()` |
 | 6 | B1 | M2 (now also granting `meru_partner` on the three D12 tables, with W6) | none new | **spike first**: pool selection in `rls.datasource.ts`; `typeorm` pinned and the structural spec; replication refused; binding rows 5, 7, 8, 9; signed `app.ctx`; poisoned-connection destruction; per-pool boot self-test | none (no partner role, no route) | rows 4 and 5 live; Anton confirms C27–C31; Jonas's `meru-dev` checks | unset `DATABASE_PARTNER_URL`; code; M2 `down()` |
 | 7 | B2 | M3 | `FirmUsageSnapshot`, `FirmAccessGrant`, `FirmAdminChangeEvent`, `User.securityStampAt` | `TenantStore` lock and the four channels; `PartnerPrincipalGuard`; `@PartnerSelfService()`; `@NotUnderGrant()`; `GrantAuditInterceptor`; `NoImpersonationGuard` on `/platform/partners/*`; gateways G1–G4 (G4 gains brand, asset and domain operations) | D6's routes; D5's grant routes; `PUT /partner/brand`, `POST /partner/brand/assets`, `GET`/`POST /partner/domains`, `POST /partner/domains/:id/verify`; jobs `firm-usage-snapshot`, `access-grant-expiry`, `firm-admin-change-notify` | row 6 live; B0 live; ADR 0023 D13 built; route-inventory test present | unset `DATABASE_GRANT_URL`; code; M3 `down()` |
-| 8 | W (ADR 0035) | 0035's M6 | 0035 §6 | 0035 §6 | 0035 §6 | row 4 live (brand step); row 3 (firm created by a partner) | 0035 §7 |
+| 8 | W (ADR 0035) | 0035's M6 | 0035 §6 | 0035 §6 | 0035 §6 | *(0035 A1)* none of rows 3–7 for M6 and steps S1–S3, S5–S9; row 4 (A2) only for S4's D12 form, which runs on today's branding route until then | 0035 §7 |
 | 9 | Step D | none | — | — | the first non-house partner, created by a Meru admin | D11's Step D list | forward-fix only |
 
 Rows 2 and 5 may run alongside others in development; in production every row ships alone.
@@ -1894,8 +1894,8 @@ says when each row first gates.
   partner console's own origin stay as stated in D10.
 - **ADR 0034 (reserved):** partner and firm overrides of **pack settings** within what the pack allows (the roadmap
   calls it "0030"; README number map). It adopts or explicitly supersedes D12's bound-and-trigger mechanism.
-- **ADR 0035:** the firm setup wizard. Starts after G2's first-admin invitation is accepted; its brand step writes
-  only what D12 allows.
+- **ADR 0035:** the firm setup wizard. Starts after the first admin's invitation is accepted (G2's, or an operator's
+  before B2); its brand step writes only what D12 allows once A2 ships, and today's branding route before.
 - **ADR 0033 (reserved):** AI. **Not a gate for anything here since 2026-12-17.**
 - **ADR 0032:** plans, metering, invoices; extends `firm_usage_snapshots` and W3 with a statement for all three
   roles per table. **It must not promise that charges a partner sets will freeze a firm's matters**: the server

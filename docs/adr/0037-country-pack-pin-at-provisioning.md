@@ -108,7 +108,8 @@ default.
 - The operator dashboard's provision form gets a country picker, filled from `GET /config-packs?vertical=` country
   rows, and a "No country pack" option with a reason field (operator only).
 - ImmiStack's onboarding (signup) sends `country`. Australia is the only option offered while AU is the only binding
-  overlay.
+  overlay. *(2026-12-18)* The firm setup wizard (ADR 0035 S6, A1) shows the pinned country **read-only**; it never
+  asks for one, because the wizard runs after the firm exists.
 
 **Tenant scope.**
 - Provisioning runs in `runAsSystem` (signup `:245`, provisioning `:706`), and the pin row is written with the new

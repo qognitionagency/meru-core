@@ -9,8 +9,16 @@ prints, and a bulk write path for real client data. Neither approval is implied 
 **Plan items:** 2.11 (this contract), 2.12 (profile, practitioners, invites), 2.13 (brand step), 2.14 (import step),
 2.15 (banking), and 2.16's removals, in `~/.claude/plans/reflective-sprouting-storm-of-22a83e6e-4b3b-44d3-abce-bf6173b99a2d.md`.
 
-**Depends on:** [ADR 0028](0028-partner-tier-and-tenancy-hierarchy.md) Release A (a firm has a partner) and D12 /
-Release A2 (brand bounds, assets, hosts); [ADR 0029](0029-hosting-region-and-data-residency.md) D2/D4 (`GET
+**Amended 2026-12-18 (Kyle, A1), after Owen's gate: FIX, not BLOCK.** His eleven items and the `it.todo` questions
+in `src/tenant/onboarding-wizard-contract.spec.ts`, `onboarding-bank-accounts.spec.ts` and
+`onboarding-import-gate.spec.ts` are answered in place, each marked *(A1)*; §11 maps them. In short: bank details
+follow Anton's 2026-12-17 rulings (typed BSB and account-number fields, no guard exemption, no reveal until a
+step-up exists); S6 confirms modules and shows the pinned country read-only; M6 no longer waits for ADR 0028; S2 is
+proposed as the gate for **import only**; `MER-TENANT-0014` and `0015` are taken. Status stays **Proposed**.
+
+**Depends on** *(A1: narrowed)*: nothing in ADR 0028 for M6 and every step except S4's D12 form, which needs Release
+A2 (D7); [ADR 0028](0028-partner-tier-and-tenancy-hierarchy.md) Release A (a firm has a partner) and D12 /
+Release A2 (brand bounds, assets, hosts) are consumed when they ship; [ADR 0029](0029-hosting-region-and-data-residency.md) D2/D4 (`GET
 /tenant/hosting` and the acknowledgement it governs). **Takes no position on** card payments (ADR 0021, Proposed) or
 AI (ADR 0033, reserved; the operator ships without AI first).
 
@@ -33,8 +41,8 @@ on one.
 - The nine screens: firm details; the hosting notice (where data is stored) to acknowledge; team and registered
   practitioners; look and feel within what the partner allows; bank details; which modules and countries;
   bringing in contacts from HubSpot or a spreadsheet; an optional website enquiry form; review and finish.
-- **Bank details are stored encrypted, shown in full only to firm admins, printed on invoices and cost
-  agreements, and every change emails every firm admin.** A changed account waits 24 hours before it is printed,
+- **Bank details are stored encrypted, shown on screen only as their last digits (a correction is a re-entry),
+  printed on invoices and cost agreements, and every change emails every firm admin.** A changed account waits 24 hours before it is printed,
   because "change the bank account on the invoice" is the commonest invoice fraud there is (operator decides, Q2).
 - **Importing is always "preview, then confirm".** The preview says how many records will be created or updated
   and which rows are broken. Nothing is written until the admin confirms that exact preview. Real client data can
@@ -126,23 +134,27 @@ reads goes through Ruth.
 | # | Key | Required | What it saves | Route (✱ = new in this ADR) | Status is `saved` when |
 |---|---|---|---|---|---|
 | S1 | `profile` | yes | legal and trading name, business registrations, address, contact email and phone, website, timezone | ✱ `GET`/`PUT /tenant/profile` | a `tenant_profiles` row has `legalName`, an address, a contact email, and every registration the pack marks required (D4) |
-| S2 | `hosting` | yes | the firm's acknowledgement of the hosting disclosure | `GET /tenant/hosting` (ADR 0029, **not built**); ✱ `POST /tenant/hosting/acknowledgements` | an acknowledgement exists for the disclosure version currently served (D5) |
+| S2 | `hosting` | *(A1, proposed, Q8)* **no, and not skippable**: it gates S7's commit, not completion | the firm's acknowledgement of the hosting disclosure | `GET /tenant/hosting` (ADR 0029, **not built**); ✱ `POST /tenant/hosting/acknowledgements` | an acknowledgement exists for the disclosure version currently served (D5) |
 | S3 | `team` | no (skip: "I work alone") | invitations, and practitioner credentials for invitees and for the admin | `POST /iam/users/invite`; `PATCH /iam/users/:id`; `GET /iam/users` | at least one invite beyond the first admin, or the admin's own credential set, or skipped (D6) |
-| S4 | `brand` | no (skip: "use the partner's brand") | the firm's overrides within its partner's bounds, logo assets | `GET`/`PUT /tenant/branding`; `POST /tenant/brand/assets` (both per ADR 0028 D12) | a `tenant_brands` row for the firm with any override, or skipped (D7) |
+| S4 | `brand` | no (skip: "use the partner's brand") | the firm's overrides within its partner's bounds, logo assets | `GET`/`PUT /tenant/branding`; `POST /tenant/brand/assets` (both per ADR 0028 D12; before Release A2, today's `PUT /tenant/branding` only, D7) | a `tenant_brands` row for the firm with any override (before A2: any brand field in `settings.branding`), or skipped (D7) |
 | S5 | `banking` | no (skip, with the consequence shown) | one or more receiving bank accounts | ✱ `/tenant/bank-accounts` family (D8) | an `active` account exists, or skipped |
-| S6 | `modules` | yes | enabled modules and countries | `GET`/`PUT /tenants/me/entitlements` | the step's confirmation is recorded (D3); the grant itself is `tenants.settings.modules` |
+| S6 | `modules` | yes | enabled modules; *(A1)* the country is shown **read-only**, pinned at creation (ADR 0037) | `GET`/`PUT /tenants/me/entitlements` (modules only; a `country:` entry is refused, ADR 0037 D1); ✱ `POST /tenant/onboarding/steps/modules/confirm` | `tenant_onboarding.modulesConfirmedAt` is set (D9) |
 | S7 | `import` | no (skip: "start empty") | contacts and pipeline from HubSpot or a spreadsheet | `GET /integrations/import/mappings`; `POST /integrations/import/:mappingKey` (amended); ✱ `GET /integrations/import/runs`, `/runs/:id`, `/runs/:id/errors.csv` | an `import_runs` row reached `committed`, or skipped (D10). **Blocked** until S2 is saved |
 | S8 | `capture` | no | a website enquiry form key and its embed snippet | `POST`/`GET /intake/keys` | an active intake key exists, or skipped (D11) |
 | S9 | `finish` | — | completion | ✱ `POST /tenant/onboarding/complete` | `completedAt` set (D12) |
 
 **Removed:** today's `storage` step (buckets are per-tenant prefixes on the platform's own store, `meru-core/CLAUDE.md`
 §5.1b; never a firm setting) and `payments` step (card collection is ADR 0021, Proposed; settlement is recorded by
-staff by hand). `countries` folds into S6 because `PUT /tenants/me/entitlements` already takes both in one
-complete-state call (`page.tsx:246-275` explains why they must travel together).
+staff by hand). *(A1)* Today's `countries` step is removed, not folded in: the country is chosen and pinned when
+the firm is created (ADR 0037 D1) and a firm admin cannot change it; S6 displays it.
 
-**Order.** The UI presents S1→S9 but any step may be opened in any order, except S7, which is blocked until S2 is
-saved. All writes are `firm_admin` only. A `platform_admin` may complete a step for a firm only under `runAsGod`
-(CRITICAL audit), never by impersonation.
+**Order.** The UI presents S1→S9 but any step may be opened in any order, except S7's commit, which is blocked until S2 is
+saved (*A1:* its dry run is not). All writes are `firm_admin` only. *(A1)* A `platform_admin` may act for a firm through exactly two routes,
+each `@Roles(PLATFORM_ADMIN)`, `NoImpersonationGuard`, `runAsGod(actor, tenantId, reason)` with its CRITICAL row on
+the firm before the work: **`GET /platform/tenants/:id/onboarding`** (status, same body as D3) and **`PUT
+/platform/tenants/:id/profile`** (S1, same body and `version` rule as D4). Never by impersonation. An operator does
+not acknowledge hosting, enter bank details, commit an import, skip a step or complete setup for a firm: each of
+those is the firm's own statement.
 
 ### D3 — Resume and completion: one read, status derived from data, skips stored with a reason.
 
@@ -161,12 +173,35 @@ saved. All writes are `firm_admin` only. A `platform_admin` may complete a step 
   "nextStep": "profile" }               // first required step not saved, else first not_started, else null
 ```
 
+- *(A1)* **The seam.** `OnboardingService.statusFor(tenantId: string, manager: EntityManager): Promise<OnboardingStatus>`
+  computes the body above. It holds one **step reader** per key, each an injectable class implementing
+  `OnboardingStepReader { key; required; skippable; read(tenantId, manager): Promise<StepFacts> }`, where
+  `StepFacts = { saved: boolean; savedAt: Date | null; savedBy: string | null; blockedReason: string | null }`. Each
+  reader runs **one query** on the request's bound manager (binding row 9, `tenant_isolation` applies). `statusFor`
+  adds the skips from `tenant_onboarding` and computes `nextStep`. Owen's unit cases stub the readers; the e2e on
+  `meru-dev` proves the real ones. `skip`, `unskip` and `complete` call `statusFor` and refuse from its answer.
+- *(A1)* **Where `savedAt` and `savedBy` come from**, per reader, and `null` when the source has no such column
+  (rendered as "saved", with no time or name, never invented):
+
+| Key | Reads | `savedAt` / `savedBy` |
+|---|---|---|
+| `profile` | `tenant_profiles` row | `updatedAt` / `updatedBy` |
+| `hosting` | `HostingAcknowledgementService.isCurrentAcknowledged` (D5) and the matching `tenant_onboarding.hostingAcknowledgements` entry | its `at` / `userId` |
+| `team` | `users` of the firm other than the first admin, and the admin's own credential | newest invitee's `createdAt` / `null` (no inviter column) |
+| `brand` | `tenant_brands` (after A2) or `tenants.settings.branding` (before) | `updatedAt` / `updatedBy`; before A2 `null` / `null` |
+| `banking` | `tenant_bank_accounts`, `status = 'active'` | `activatedAt` / `createdBy` |
+| `modules` | `tenant_onboarding` | `modulesConfirmedAt` / `modulesConfirmedBy` |
+| `import` | newest `import_runs` row with status `committed` or `committed_with_errors` | its commit time / `createdBy` |
+| `capture` | an active `lead_intake_keys` row | `createdAt` / `createdBy` |
+| `finish` | `tenant_onboarding` | `completedAt` / `completedBy` |
+
 - **Status is computed from the step's own tables** on every read (D2's last column), never from a flag the
   browser sends. This is the §7.3 rule applied to onboarding: the old wizard announced "branding saved" or "invites
   recorded" from client-side counters. A step that has no data to read (S6's confirmation) stores only that fact.
 - **`tenant_onboarding`** (one row per firm) stores what data cannot show: `contractVersion`, per-step `skips`
   (`{reason, by, at}`), S6's `modulesConfirmedAt`/`By`, S2's acknowledgements (D5), `completedAt`, `completedBy`.
-- **`POST /tenant/onboarding/steps/:key/skip`** `{reason}`: only for steps D2 marks skippable; 400 otherwise.
+- **`POST /tenant/onboarding/steps/:key/skip`** `{reason}`: only for steps D2 marks skippable; 400 `MER-VAL-0001`
+  otherwise (*A1:* `profile`, `modules` and `hosting` are not skippable).
   `DELETE` of a skip is a `POST …/unskip` (no `DELETE` grant; the row keeps history in `audit_logs`).
 - **No draft state is stored**, on the server or in the browser. A step half-typed and not submitted is lost on
   reload; **bank details and import files are never written to `localStorage`, `sessionStorage` or a URL.**
@@ -196,10 +231,30 @@ from the pack** (D14: `firmSetup.registrationSchemes`, declared by the AU overla
 
 `tenants.name` stays the display name; `legalName` is what documents print as the supplier.
 
+*(A1)* **Tax status and the numbers documents print.** The tax invoice prints neither a business number nor a GST
+statement today. Counsel's question (Q4) stays open; the contract makes sure the fields exist and that no document
+claims what is not recorded:
+- `tenant_profiles` gains **`gstRegistered boolean NULL`**: `null` is "not recorded", never "no".
+- The firm's business number is a registration (`registrations[]`, scheme from the pack, for AU the overlay's
+  business-number scheme). The generation context exposes it as `tenant.profile.registration.<scheme>`.
+- Templates gain an optional key **`requiresTrue: string[]`** (one three-part pack-schema change, in the `firmSetup`
+  commit): generation refuses unless each named path is exactly `true`, naming the field, like `requires[]`. The
+  AU `tax_invoice` declares `requires: ["tenant.profile.registration.<the AU business-number scheme>"]` and
+  `requiresTrue: ["tenant.profile.gstRegistered"]`. A firm that is not registered, or has not said, gets a refusal,
+  never a document titled "tax invoice". Whether such a firm needs a plain invoice template, and what GST wording a
+  registered firm's invoice needs, are `[NEEDS DATA: counsel or the firm's accountant, Q4]`.
+- **The registered-agent number on the cost agreement is per agent, not per firm.** The number already lives on the
+  user (`users.practitionerCredential` and `practitionerCredentialType`, FR-1.2). The context gains `practitioner.*`,
+  read from the user named by the record's promoted `assignedTo`; `cost_agreement` declares
+  `requires: ["practitioner.credential"]`, so a matter with no assigned agent, or an agent with no recorded number,
+  is refused. The document prints the number as recorded; nothing in it may say "verified" (the platform does not
+  check it against the register). `[NEEDS DATA: counsel, Q9: whether the agreement must name the responsible agent,
+  and whether the assigned user is that agent]`
+
 Routes: `GET /tenant/profile` (any member: it is printed on documents they generate); `PUT /tenant/profile`
 (`firm_admin`), strict audit entry with before/after values (no secrets in this table).
 
-### D5 — S2 Hosting acknowledgement: required, collected only when the disclosure is complete, and the gate for importing real data.
+### D5 — S2 Hosting acknowledgement: collected only when the disclosure is complete, and the gate for importing real data *(A1: proposed as not required for completion, Q8)*.
 
 ADR 0029 D4 requires the firm's onboarding screen to collect an acknowledgement of the hosting disclosure,
 "recorded the way assent is recorded, with `isSignature: false`", and **only when `GET /tenant/hosting` reports
@@ -212,8 +267,22 @@ ADR 0029 D4 requires the firm's onboarding screen to collect an acknowledgement 
   (workspace `CLAUDE.md` §7.4).
 - While `GET /tenant/hosting` does not exist or answers `complete: false`, S2 reports `blocked`
   (`hosting_disclosure_incomplete`), the wizard says "the hosting notice is not ready", **and S7 stays blocked**.
-- **The import commit refuses** (409 `MER-TENANT-0015`, proposed) for a firm with no acknowledgement of the current
-  disclosure version. This is the only place in this ADR where the operator's "real data only once the legal
+- **The import commit refuses** (409 **`MER-TENANT-0015`** `TENANT_HOSTING_NOT_ACKNOWLEDGED`, *A1: taken*) for a
+  firm with no acknowledgement of the current disclosure version. **Dry runs are allowed before it** (they write
+  only an `import_runs` plan with codes and column names, no record).
+- *(A1)* **The check, named.** `HostingAcknowledgementService.isCurrentAcknowledged(tenantId): Promise<{ acknowledged:
+  boolean; reason: 'disclosure_not_served' | 'disclosure_incomplete' | 'not_acknowledged' | null }>`. `ImportService`
+  calls it once per commit request, before `import.commit_started`; the 409's `details.reason` carries `reason`.
+  While `GET /tenant/hosting` is not built it answers `{acknowledged: false, reason: 'disclosure_not_served'}`, so
+  **every commit is refused everywhere until ADR 0029 ships**, dev and the demo firm included.
+- *(A1)* **The one switch.** `IMPORT_HOSTING_GATE` (`on` | `off`), default `on`, read at boot. Set to `off` **only on
+  the dev service** (`meru-core-api-dev`, a structure-only database with no real client data) by Jonas on the
+  operator's written instruction, so the HubSpot rehearsal can run. With `off`, every commit's response and its
+  `import.commit_started` entry carry `hostingGate: "off"`, boot logs a warning, and `/health/capabilities` reports
+  it. Never `off` on a service whose database holds real client data; Owen's spec asserts the default.
+- *(A1)* **Completion (proposed, operator decision Q8):** S2 is **not** required for `POST /tenant/onboarding/complete`
+  and cannot be skipped. A firm can finish setup and use the product with records it types by hand; it cannot bulk
+  import until it has acknowledged. Recommended because otherwise no firm can finish setup until ADR 0029 ships. This is the only place in this ADR where the operator's "real data only once the legal
   blockers are closed" becomes code; the rest (agreement signed, restore tested, readiness runbook) is operational
   and is not checked here.
 
@@ -239,7 +308,17 @@ the partner's bounds (`app.enforce_brand_bounds()`, 0028 D12.8), so the UI hidin
 control. The preview is client-side (Elena). **No brand field can hide or reword the hosting notice or any honesty
 label** (0028 D12.1).
 
-### D8 — S5 Banking details: a versioned, encrypted table; full details to firm admins only; printed on the documents that need them; every change announced.
+*(A1)* **Before ADR 0028 Release A2** there is no `tenant_brands`, no bounds and no asset route. S4 then saves through
+today's `PUT /tenant/branding` (`settings.branding`, which A2's M5 copies forward) and the step does not wait.
+
+*(A1)* **When no storage driver is configured** (dev today: `StorageDriverRegistry.available()` is empty, and an
+upload answers 503 with `unavailableReason: 'storage_not_configured'`, `storage.service.ts:139-144`), S4 is **not**
+`blocked`: names and colours still save. `GET /tenant/onboarding` returns, on the `brand` step,
+`unavailable: [{ part: "logo", reason: "storage_not_configured" }]`, computed from `available()` on every read; the
+UI disables the logo control and says "Logo upload is not available yet", never a spinner or a silent failure. The
+step's status follows D3 regardless. The same field is how any step reports a part it cannot offer.
+
+### D8 — S5 Banking details: a versioned, encrypted table; last digits only on screen (A1); printed on the documents that need them; every change announced.
 
 **Table `tenant_bank_accounts`**, insert-only per version:
 
@@ -273,7 +352,7 @@ running code in the API process, which decrypts for every invoice. Say so in the
 
 | Actor | Can |
 |---|---|
-| `firm_admin` | list (masked); add; replace (new version); deactivate; cancel a pending version; **reveal** full details: `POST /tenant/bank-accounts/:id/reveal`, with an MFA-verified session once ADR 0028 B0 is live, strict audit entry first, rate-limited. `POST` so it is never reachable under a read-only access grant |
+| `firm_admin` | list (masked); add; replace (new version); deactivate; cancel a pending version. *(A1)* **No reveal** until step-up exists (below): the screen shows the last digits only, and a correction is a replacement (a new, versioned row) |
 | `staff` | list (masked); generate documents that print the active account |
 | `client` | sees the details only on a document generated for a record they own (`DocumentAccessService.assertOwnsEntity`, `document-generation.service.ts:305-307`). That is intended: the client is being asked to pay into it |
 | partner (`meru_partner`) | **nothing**: no privilege on the table |
@@ -290,8 +369,63 @@ running code in the API process, which decrypts for every invoice. Say so in the
    any firm admin may cancel it. A sweep activates due rows (it needs the job tick, plan 0.4). The 24-hour wait is
    the operator's to confirm (Q2); with 0 hours rules 1 and 2 still hold.
 4. Routes: `GET /tenant/bank-accounts`; `POST /tenant/bank-accounts`; `POST /tenant/bank-accounts/:id/replace`;
-   `POST /tenant/bank-accounts/:id/deactivate`; `POST /tenant/bank-accounts/:id/cancel`; `POST
-   /tenant/bank-accounts/:id/reveal`. All ✱ new.
+   `POST /tenant/bank-accounts/:id/deactivate`; `POST /tenant/bank-accounts/:id/cancel`. All ✱ new. *(A1)* **No
+   reveal route is mapped** in this release (a request is the router's 404).
+5. *(A1)* **"First account" means the firm has never had a row for that purpose in any state but `cancelled`.**
+   Deactivating and adding again is a replacement, pending 24 hours, so it cannot be used to skip the wait.
+
+*(A1)* **What the request carries: Anton's rulings of 2026-12-17.** One named DTO per scheme, typed fields, never a
+combined string. This release offers one scheme:
+
+```jsonc
+// POST /tenant/bank-accounts   and   POST /tenant/bank-accounts/:id/replace
+// CreateBankAccountDto { purpose, label, accountName, bankName?, currency, scheme, auBsb }
+{ "purpose": "operating", "label": "Main account", "accountName": "Acme Migration Pty Ltd",
+  "bankName": "…", "currency": "AUD", "scheme": "AU-BSB",
+  "auBsb": { "bsb": "062000", "accountNumber": "12345678" } }   // AuBsbAccountDto
+```
+
+- `bsb`: a JSON **string** of **exactly 6 digits**. `accountNumber`: a JSON string of **5 to 10 digits**. No spaces,
+  hyphens or other characters (the UI strips them before sending). A JSON number is refused, because a leading zero
+  would be lost. `scheme` must be one the tenant's pack offers (`firmSetup.bankSchemes`) and one core has a typed DTO
+  for; today only `AU-BSB`.
+- **A combined value is refused:** any field holding more digits than its rule allows fails its own rule, and any
+  extra key (`details`, `account`, `bsbAccount`) fails `forbidNonWhitelisted`. 400 (the validation code the exception filter assigns, `MER-VAL-0001` today,
+  `http-exception.filter.ts:23`) with a fixed message naming the field ("bsb must be exactly 6 digits"), never the value.
+- **No card-data-guard exemption.** The bank-account routes call the guard (`CardDataGuardService`, ADR 0026 §4) on
+  **each field on its own**, like every other write. A 6-digit or 5-to-10-digit field can never match the detector's
+  13-to-19-digit Luhn rule (`src/common/card-data-detector.ts:65`), so the measured ~9.9% false flag, which came from
+  a BSB and account number **joined** into one run, cannot occur. Typed fields fix it; an exemption is not needed.
+  The earlier "exempt plus label" proposal is withdrawn. Free text everywhere else stays scanned as today.
+- **The masked hint** stored in `displayHint` and shown on every list, email and audit entry: the last 3 digits of the
+  BSB and the last 4 of the account number (`BSB ***-000, account ****5678`).
+
+*(A1)* **Where the digits must never reach.** Each is a spec:
+
+| Surface | Rule |
+|---|---|
+| Audit context | bank-account id, purpose, `displayHint`, actor, IP. Never `bsb`, `accountNumber` or ciphertext. The guard's own audit context records `detector` only |
+| Logs | no logger call receives the DTO, the decrypted details or the ciphertext; a grep spec over `TenantBankAccountService` and `DocumentGenerationService`. No request body is logged anywhere today (grep 2026-12-18); that stays true |
+| Validation errors | fixed messages naming the field; no `$value` placeholder in any bank DTO message; the exception filter never echoes the request body |
+| Decryption errors | a code (`bank_details_unreadable`) and the row id, never envelope bytes |
+| Search index | `tenant_bank_accounts` is never indexed. **A filed invoice PDF is not text-indexed:** filing goes through `DocumentsService.upload`, which does not call `DocumentHubService.indexDocumentForSearch`, and that method indexes name, file type, metadata and an AI summary of those three, never file bytes; no text extraction exists (`document-hub.service.ts:200-230, 321`, grep 2026-12-18). Rule: generation puts no `tenant.bank.*` value into a filed document's `name` or `metadata`, and sets `metadata.printsBankDetails: true` |
+| AI | a document with `metadata.printsBankDetails: true` is never sent to an AI provider: `POST /documents/:id/analyze` and the search summary skip it `[UNVERIFIED: which analyze path reads file bytes; Luke greps and gates each]` |
+| Exports | `GET /crm/entities/export`, `GET /payments/export`, `POST /audit/logs/export`, `POST /analytics/reports/:id/export` read no bank table; a spec asserts only `TenantBankAccountService` and `DocumentGenerationService` inject the `TenantBankAccount` repository. The only place the full digits leave the API is a generated document, by design, under its existing access rules |
+| Email | change notices carry `displayHint` only |
+| Browser storage and URLs | never (D3) |
+
+*(A1)* **Reveal, specified for later, not built now.** It ships only with a step-up that proves a **fresh** second
+factor, never a session property:
+- `POST /tenant/bank-accounts/:id/reveal` with body `{ "code": "123456" }` (`firm_admin`, the caller's own TOTP).
+- Wrong code **or** a code whose time step this user has already used for any purpose: 401 `MER-AUTH-0005` (one code
+  for both, so the answer is not an oracle). No MFA enrolled: 403 `MER-AUTH-0004`. Under a grant or impersonation:
+  403 `MER-AUTH-0017`.
+- Replay needs a per-user record of the last accepted time step, written atomically (`UPDATE … WHERE "lastMfaStep" <
+  :step`), which does not exist today (grep 2026-12-18: no replay record).
+- Rate limits: the route joins `MfaAttemptLimitInterceptor`'s set (wrong codes, per account and source), and at most
+  10 successful reveals per user per 24 hours, then 429 `MER-RATE-0001`.
+- Strict audit entry before the details are returned; every firm admin emailed.
+- It needs its own amendment and Anton's review before it is built.
 
 **On documents.** `DocumentGenerationService.buildContext` gains `tenant.profile.*` (D4) and, **only when the
 template's JSON references `tenant.bank.`** (the same test it already applies to `paymentsTotal`, `:179`),
@@ -302,30 +436,23 @@ naming the template, the record and the bank-account row id printed. Which templ
 data (D14): proposed, `tax_invoice` and `cost_agreement` print `operating`; client deposits and the client-money
 account are a counsel question (Q3).
 
-**The card-data guard false-flags bank details. Open, pending Anton's ruling.** Luke measured that the
-guard (`src/tenant/services/card-data-guard.service.ts`, ADR 0026 §4) flags a bare BSB plus a 9-digit
-account number as a card number **about 9.9% of the time**. In `block` mode that refuses the write. I
-did not re-measure it. The mechanism is confirmed in code: `src/common/card-data-detector.ts:65` flags
-any Luhn-valid run of 13 to 19 digits, and a 6-plus-9-digit run passes Luhn about one time in ten. Until Anton
-rules, the banking fields must not be refused by the guard:
-- **The S5 structured fields** (the scheme fields that go into `detailsCiphertext`) **are exempt from
-  the guard**. Those routes do not call it. They are validated against their scheme's format and
-  encrypted, and they are not free text where a card number could hide. Proposed default.
-- **Free text where a firm or client may type bank details** (comments, thread messages, VAC fields:
-  every surface the guard already scans) stays scanned. If it stays in `block` mode, a hit that also
-  parses as a valid account number for the tenant's offered `bankSchemes` (D14) is **labelled, not
-  refused**: "this looks like a bank account number, not a card. Check before saving." The guard's
-  audit context records `detector` and `matchedAs: "bank-account?"`, never the digits.
-- Anton picks one: exempt plus label as above, or something stricter. Owen gates whichever ships with
-  a spec: a BSB plus account number corpus is never blocked, and a real test PAN is still caught.
+*(A1)* The card-data guard question that stood here is closed by Anton's ruling above: typed fields, each scanned,
+no exemption.
 
 **Card payments stay out.** No checkout, no stored card, no payment link here. ADR 0021 decides those later.
 
-### D9 — S6 Modules and countries: the existing route, unchanged.
+### D9 — S6 Modules: the existing route; the country is shown, not chosen *(A1)*.
 
-One `PUT /tenants/me/entitlements` with modules and `country:XX` grants together; a module the plan does not
-cover returns the server's 400 naming it, shown as is (`page.tsx:246-275`). The step's confirmation is stored in
-`tenant_onboarding`. AI modules are shown as "not connected" (the operator ships without AI first; ADR 0029 D5).
+- **Modules** are saved with `PUT /tenants/me/entitlements`, modules only. A `country:` entry is refused (ADR 0037
+  D1); the derived entry the `GET` returns is sent back unchanged or not at all `[UNVERIFIED: whether the PUT's
+  complete-state semantics require the derived entry to be echoed; Luke checks and the UI follows]`. A module the plan
+  does not cover returns the server's 400 naming it, shown as is.
+- **The country** is displayed read-only from the firm's pin, with "set when your firm was created; ask your
+  provider to change it". It is never an input.
+- **The confirmation:** `POST /tenant/onboarding/steps/modules/confirm` (`firm_admin`, no body) sets
+  `tenant_onboarding.modulesConfirmedAt` and `modulesConfirmedBy`, with an audit entry. S6 is `saved` once it is set.
+  Changing modules later does not clear it.
+- AI modules are shown as "not connected" (the operator ships without AI first; ADR 0029 D5).
 
 ### D10 — S7 Import: the pack's mappings, a stored and audited plan, commit through the record service.
 
@@ -335,7 +462,8 @@ cover returns the server's 400 naming it, shown as is (`page.tsx:246-275`). The 
    `id`, `"tenantId"`, `mappingKey`, `packCode`, `packVersion`, `fileSha256`, `fileName`, `rowCount`, `creates`,
    `updates`, `skips`, `unmappedColumns`, `missingColumns`, `errors` (`[{row, code, column}]`, **codes and column
    names only, never cell values**), `status: planned`, `createdBy`, `createdAt`, `expiresAt` (24 h). The response
-   is today's plan plus `importRunId`. **The file is not stored**; it stays on the firm's machine.
+   is today's plan plus `importRunId`. **The file is not stored**; it stays on the firm's machine. *(A1)* A dry run
+   is allowed before S2 is acknowledged.
 3. **Commit:** `POST /integrations/import/:mappingKey?commit=true&importRunId=<id>` with the **same file**. The
    server refuses with 409 unless the run is the caller tenant's, `planned` or `committing`, unexpired, and the
    file's SHA-256, the mapping key and the pack version all match the run. So what commits is the plan that was
@@ -355,10 +483,21 @@ cover returns the server's 400 naming it, shown as is (`page.tsx:246-275`). The 
 6. **Audit:** one strict entry before the commit starts (`import.commit_started`: run id, mapping, file hash, row
    count, actor) and one after (`import.committed`: counts). Not one per row.
 7. **Errors:** row errors carry a code and the column, never the value; database errors are mapped to codes (a
-   unique violation becomes `duplicate`), never passed through (`import.service.ts:327-331` today). `GET
+   unique violation becomes `duplicate`), never passed through. *(A1)* **Still violated at
+   `import.service.ts:436`** (`row.errors.push(err instanceof Error ? err.message : String(err))`): a Postgres
+   unique violation's message names the key **and its value**. **Fix for Luke:** a function `importErrorCode(err)`
+   mapping `QueryFailedError` by SQLSTATE (`23505` → `duplicate`, `23502` → `missing_value`, `22001` →
+   `value_too_long`, `22P02`/`22007`/`22008` → `invalid_value`, `23514` → `rejected_by_rule`), the record service's
+   own refusals by class (the payment gate → `payment_gate`, a `lockedWhen` refusal → `field_locked`, a 403 →
+   `forbidden`), anything else → `write_failed`; push `{row, code, column}` (column from the constraint or the
+   exception where known, else `null`); log the run id, row number and SQLSTATE only, never `err.message` or
+   `err.detail`. A spec feeds a duplicate email and asserts no `@` anywhere in the response, the run row or the log. `GET
    /integrations/import/runs/:id/errors.csv` returns row number, column and code, so the admin fixes their own file.
-8. **Gates:** S2 acknowledged (D5); `firm_admin` only (as today, `integrations.controller.ts:170`); 5,000 rows per
-   file (a bigger export is split; the UI says so).
+8. **Gates:** S2 acknowledged for a commit (D5); `firm_admin` only (as today, `integrations.controller.ts:170`);
+   5,000 rows per file (a bigger export is split; the UI says so).
+9. *(A1)* **Roles on the run routes:** `GET /integrations/import/runs`, `GET /integrations/import/runs/:id` and
+   `GET /integrations/import/runs/:id/errors.csv` are **`firm_admin` only**, the same as the import itself, under
+   `PolicyGuard`. A run of another tenant is 404 by RLS. `platform_admin` has no route here.
 
 **Mapping language extensions** (one three-part pack-schema change, `meru-core/CLAUDE.md` §4.2: Zod,
 `packs:schema`, the loader's key list; additive, existing mappings unchanged):
@@ -394,8 +533,9 @@ host (ADR 0028 D12) is the snippet's origin. The form's consent text is the firm
 
 ### D12 — S9 Finish.
 
-`POST /tenant/onboarding/complete` (`firm_admin`) refuses with 409 `MER-TENANT-0014` (proposed), listing the
-required steps not `saved`; otherwise sets `completedAt`/`completedBy` and writes an audit entry. Skipped steps stay
+`POST /tenant/onboarding/complete` (`firm_admin`) refuses with 409 **`MER-TENANT-0014`**
+`TENANT_ONBOARDING_INCOMPLETE` (*A1: taken*; 0015 is D5's, 0016 is ADR 0037's, 0017 is ADR 0028 D13.1's), listing
+in `details.steps` the required steps not `saved` (from `OnboardingService.statusFor`); otherwise sets `completedAt`/`completedBy` and writes an audit entry. Skipped steps stay
 listed on the firm's settings page as "not set up", with what each costs (no banking: invoices and cost agreements
 cannot be generated).
 
@@ -470,8 +610,9 @@ audited and commits exactly what was previewed; bank details are encrypted, vers
 to a partner; real client data cannot be imported before the hosting notice is acknowledged.
 
 **Unpleasant, stated plainly:**
-- **S2 blocks completion until ADR 0029's `GET /tenant/hosting` ships with `complete: true`.** No firm can finish
-  setup, or import, before that. This is deliberate; it is also on the critical path for the first firm.
+- **S2 blocks every import commit until ADR 0029's `GET /tenant/hosting` ships with `complete: true`** (A1: and, if
+  the operator accepts Q8, only imports; firms can finish setup and type records by hand). This is deliberate; it is
+  on the critical path for the first firm's HubSpot move.
 - **Imports get slower**: each row now goes through the record service (one transaction, a search-index write).
 - **A bank-account change takes 24 hours to reach invoices** (if Q2 is accepted), and every change emails every
   firm admin.
@@ -508,14 +649,26 @@ Each row: migration → entity registration → services → routes → specs �
 
 | # | What | Depends on | Rollback |
 |---|---|---|---|
-| 1 | **M6 `AddFirmSetup`**: `tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts` (with its trigger and partial unique indexes), `import_runs`; ENABLE + FORCE, `tenant_isolation`, grants to `meru_app` only; `completedAt` set for firms whose legacy `onboardingComplete` is true; `timezone` copied from `settings.branding.timezone`. Register in `ALL_MIGRATIONS`, `ALL_ENTITIES` (`TenantProfile`, `TenantOnboarding`, `TenantBankAccount`, `ImportRun`) and `MigrateService.rlsMigrations` (these are tenant tables; confirm the dynamic loop covers them, else list them) | ADR 0028 rows 3 and 4 (Releases A, A2) live; timestamp taken at build time (0028 §6) | M6 `down()` (§7) |
+| 1 | **M6 `AddFirmSetup`**: `tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts` (with its trigger and partial unique indexes), `import_runs`; ENABLE + FORCE, `tenant_isolation`, grants to `meru_app` only; `completedAt` set for firms whose legacy `onboardingComplete` is true; `timezone` copied from `settings.branding.timezone`. Register in `ALL_MIGRATIONS`, `ALL_ENTITIES` (`TenantProfile`, `TenantOnboarding`, `TenantBankAccount`, `ImportRun`) and `MigrateService.rlsMigrations` (these are tenant tables; confirm the dynamic loop covers them, else list them) | *(A1)* **nothing in ADR 0028**: M6 references no `kind`, `partnerId` or D12 table; timestamp taken at build time, the next free above the newest file in `src/migrations/` | M6 `down()` (§7) |
 | 2 | `credential-cipher.ts`: `keyId` and associated data, additive; connector envelopes without `keyId` still decrypt | — | revert; no stored data uses the new form yet |
 | 3 | Pack schema: `firmSetup` and the D10 mapping extensions (Zod, `npm run packs:schema`, loader key list, `config-pack-loader.service.spec.ts`) | — | revert the commit; packs omitting the keys still load |
-| 4 | `ImportService`: run rows, hash binding, chunked commit through `CrmService`, coded errors, audit, the S2 gate, the new transforms | rows 1, 3 | revert; `import_runs` rows stay as history |
+| 4 | `ImportService`: run rows, hash binding, chunked commit through `CrmService`, coded errors (the `:436` fix), audit, **the S2 gate in the same release** (`isCurrentAcknowledged`, refusing every commit until ADR 0029 ships, and the `IMPORT_HOSTING_GATE` switch), the new transforms | rows 1, 3; the gate's service stub from row 5 | revert; `import_runs` rows stay as history |
 | 5 | Services and routes: `TenantProfileService` (`/tenant/profile`), `HostingAcknowledgementService` (`/tenant/hosting/acknowledgements`, needs ADR 0029's register), `TenantBankAccountService` (`/tenant/bank-accounts/*`, the activation sweep in the daily tick), `OnboardingService` (`/tenant/onboarding`, `/skip`, `/unskip`, `/complete`); `BrandingService.get().onboardingComplete` compatibility | rows 1, 2 | revert routes; data stays |
 | 6 | `DocumentGenerationService.buildContext`: `tenant.profile.*`, `tenant.bank.*` only when referenced; the audit entry | rows 2, 5 | revert; templates that require bank fields then refuse, which is safe |
 | 7 | Pack authoring (separate commits, version bumps): AU overlay `firmSetup`; HubSpot mappings; `tax_invoice`/`cost_agreement` blocks | rows 3, 6; a sample HubSpot export | a further version restoring the previous content (packs never go back a version) |
 | 8 | Mira: the wizard against `GET /tenant/onboarding`; removals (plan 2.16) | rows 5–7 | redeploy the previous frontend |
+
+*(A1)* **Release order, confirming Owen's with three corrections.** Each ships alone with the rollback above.
+1. M6 (decoupled) and the profile step (`TenantProfileService`, `/tenant/profile`, the two operator routes in D2).
+2. Team, modules (with `POST …/steps/modules/confirm`) and website-form steps, on existing routes.
+3. `GET /tenant/onboarding`, skip and unskip, complete (`OnboardingService.statusFor` and its readers).
+4. Import through the record service with the CSV mappings, the run routes and the `:436` fix. **Correction 1:** the
+   S2 commit gate ships in this release, not later, because it is the operator's "no real data before the legal
+   blockers close"; until ADR 0029 it refuses every commit, and dry runs work.
+5. Then, as inputs arrive: banking (**correction 2:** the cipher change, row 2, goes first, and the Anton DTO with
+   it); the hosting acknowledgement route (when ADR 0029 serves `GET /tenant/hosting`); HubSpot mappings (when a
+   sample export arrives, Q5); brand (**correction 3:** brand does not wait for ADR 0028 A2; it ships on today's route
+   first and moves to D12 with A2).
 
 ---
 
@@ -554,7 +707,7 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 | 11 | Row errors and `errors.csv` for a file containing a duplicate email | codes and columns only; no cell value anywhere in the response or the run row |
 | 12 | Audit after an import | one `import.commit_started` and one `import.committed`, in the firm's log |
 | 13 | `GET /tenant/bank-accounts` as `firm_admin` and `staff` | masked only; no `detailsCiphertext` in any response |
-| 14 | `reveal` as `firm_admin`, `staff`, under an access grant, as `platform_admin` | 200 with audit first; 403; 403 (read-only); 404 (no such route for platform) |
+| 14 | *(A1: replaced by row 25 in this release.)* When the step-up reveal ships: `reveal` with a fresh code, a wrong code, a reused code, as `staff`, under a grant | 200 with audit first; 401 `MER-AUTH-0005`; 401 `MER-AUTH-0005`; 403; 403 `MER-AUTH-0017` |
 | 15 | Replace an active account | new row `pending`, old still printed; every firm admin emailed; after `effectiveAt` the new one prints; cancel before then restores nothing to change |
 | 16 | **DB:** copy one row's `detailsCiphertext` onto another row or another tenant's row (as owner, on `meru-dev`), then generate an invoice | decryption fails; generation refuses; nothing printed |
 | 17 | **DB:** `UPDATE tenant_bank_accounts SET "detailsCiphertext" = …` as `meru_app` | trigger refuses |
@@ -563,6 +716,19 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 | 20 | Brand step with an override outside the partner's bounds | 400; **DB:** refused (0028 row 82) |
 | 21 | Existing firm with legacy `onboardingComplete: true` after M6 | `completedAt` set; not routed to the wizard; GovX tenant's branding read unchanged |
 | 22 | `cross-tenant.sh` after M6 | 10/10 |
+| 23 | *(A1)* `POST /tenant/bank-accounts` with `bsb` 5 or 7 digits, `"062-000"`, a JSON number, `accountNumber` 4 or 11 digits, an extra `details` key, and a combined `"06200012345678"` in either field | 400 `MER-VAL-0001` each, message naming the field, no digits in the body |
+| 24 | *(A1)* A corpus of valid BSB and account-number pairs through the bank-account routes with the card guard in `block` mode; a real test PAN in the same corpus's free-text fields | never blocked; the PAN is caught |
+| 25 | *(A1)* `POST /tenant/bank-accounts/:id/reveal` | 404 (not mapped) |
+| 26 | *(A1)* Deactivate the only account, then add another | the new row is `pending` for 24 hours |
+| 27 | *(A1)* `OnboardingService.statusFor` with stubbed readers; `complete` with `modules` unsaved; skip `profile`, `modules`, `hosting` | correct body and `nextStep`; 409 `MER-TENANT-0014` with `details.steps: ["modules"]`; 400 each |
+| 28 | *(A1)* `ImportService` commit with `isCurrentAcknowledged` stubbed false; true with a different file; another tenant's run; expired run; dry run with it false | 409 `MER-TENANT-0015`; 409; 404; 409; 200 |
+| 29 | *(A1)* `IMPORT_HOSTING_GATE` unset | `on` |
+| 30 | *(A1)* `GET /integrations/import/runs*` as `staff`, `client`, another tenant's `firm_admin` | 403, 403, 404 |
+| 31 | *(A1)* `GET /tenant/onboarding` with no storage driver | `brand.unavailable: [{part: "logo", reason: "storage_not_configured"}]`; status not `blocked` |
+| 32 | *(A1)* Generate `tax_invoice` with `gstRegistered` null, false, true without the business number, true with it; `cost_agreement` with no `assignedTo`, an agent with no credential | refused naming `gstRegistered` twice, then the registration, then printed; refused naming `practitioner.credential` twice |
+| 33 | *(A1)* `GET /platform/tenants/:id/onboarding` and `PUT /platform/tenants/:id/profile` as `platform_admin`, as a firm admin, under impersonation | 200 with a CRITICAL row on the firm first; 403; 403 |
+| 34 | *(A1)* Generate an invoice that prints bank details, then search for its account number; read the filed document's `metadata` and audit entry | no hit; `printsBankDetails: true`, no digits |
+
 
 ---
 
@@ -577,6 +743,9 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 | Q5 | A sample HubSpot contacts and deals export from the first firm, to verify column names and value lists | partner, first firm `[NEEDS DATA]` |
 | Q6 | Notes, activity history and companies from HubSpot: when, and whether the partner tells firms before they switch HubSpot off | **operator**, Rafael |
 | Q7 | Who writes the hosting notice's text and when ADR 0029's register is complete, since S2 and every import wait on it | Jonas, Theo, counsel |
+| Q8 | *(A1)* Is the hosting acknowledgement required to **complete** setup, or only to **import**? Recommended: import only, dry runs allowed before it (D5) | **operator** |
+| Q9 | *(A1)* Must the cost agreement name the responsible registered agent and their number, and is the record's assigned user that agent? | counsel `[NEEDS DATA]` |
+| Q10 | *(A1)* May `IMPORT_HOSTING_GATE` be set `off` on the dev service for the HubSpot rehearsal? Recommended: yes, dev only, in writing (D5) | **operator**, Jonas |
 
 ---
 
@@ -590,3 +759,29 @@ makes those rows unreadable, so the cipher change is forward-fix only from then 
 - **Felix:** the firm onboarding guide (plan 2.24), including what is not imported from HubSpot.
 - **Jonas:** the daily tick must run (plan 0.4) or pending bank accounts never activate; the bank-change emails need
   a verified sending domain (plan 0.8).
+
+## 11. First amendment (A1) — Kyle, 2026-12-18, after Owen's gate (FIX). Not yet re-gated.
+
+| # | Owen's item | Answer |
+|---|---|---|
+| 1 | D8 must follow Anton: typed fields, no exemption, where digits never reach, invoice PDF indexing | `CreateBankAccountDto` with `AuBsbAccountDto` (6 digits; 5 to 10); combined refused; each field scanned, no exemption; the "never reach" table; a filed invoice is not text-indexed (D8) |
+| 2 | Reveal needs a fresh code | not offered in this release; last digits only; correction is a replacement; the later reveal's body, codes and limits specified (D8) |
+| 3 | S6 country | read-only from the pin; `POST /tenant/onboarding/steps/modules/confirm` (D2, D9) |
+| 4 | Operator route | `GET /platform/tenants/:id/onboarding`, `PUT /platform/tenants/:id/profile`, `runAsGod` (D2) |
+| 5 | M6 coupled to 0028 | decoupled; brand uses today's route before A2 (§6, D7) |
+| 6 | Status method | `OnboardingService.statusFor` with one reader per step; the `savedAt`/`savedBy` table (D3) |
+| 7 | GST, ABN, agent number | `gstRegistered`, registration in context, `requiresTrue`; per-agent number from `assignedTo` (D4) |
+| 8 | Hosting step blocks completion | proposed: import only (Q8); `HostingAcknowledgementService.isCurrentAcknowledged`; dev switch (D5) |
+| 9 | Run route roles; `:436` | `firm_admin` only; `importErrorCode` by SQLSTATE and class (D10) |
+| 10 | Brand without storage | `unavailable: [{part: "logo", reason: "storage_not_configured"}]`, not blocked (D7) |
+| 11 | Error codes | `MER-TENANT-0014` and `0015` taken (D5, D12) |
+
+**`it.todo` answers:** the operator route (D2); run-route roles (D10 item 9); the four-table DB rows stay
+`rls:verify` and `cross-tenant.sh` on `meru-dev` (D13 unchanged); resume and skip and complete through `statusFor`
+(D3, §8 row 27); the reveal body (D8, not built now, §8 row 25); exports and PDF indexing (D8 table, §8 row 34);
+the import gate's method (D5, §8 row 28); dev and the demo firm (refused until ADR 0029, unless the dev switch is set,
+D5, Q10).
+
+**Withdrawn:** the reveal route in this release; the card-guard exemption; the "countries" input in S6; M6's
+dependency on ADR 0028.
+

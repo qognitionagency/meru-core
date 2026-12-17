@@ -17,6 +17,7 @@ import { TenantFeeOverride } from './entities/tenant-fee-override.entity';
 import { PaymentsService } from './payments.service';
 import { PaymentsController } from './payments.controller';
 import { FeeScheduleService } from './fee-schedule.service';
+import { PaymentGateService } from './payment-gate.service';
 import { VerticalPackModule } from '../tenant/vertical-pack.module';
 import { AuditModule } from '../audit/audit.module';
 
@@ -47,7 +48,17 @@ import { AuditModule } from '../audit/audit.module';
     StripeService,
     PaymentsService,
     FeeScheduleService,
+    // ADR 0030 — one payment gate for both stage-write paths. Exported for
+    // WorkflowModule (transition), CrmModule (PATCH) and DocumentsModule
+    // (bindingFor, to find a record's client for a generated invoice).
+    PaymentGateService,
   ],
-  exports: [BillingService, StripeService, PaymentsService, FeeScheduleService],
+  exports: [
+    BillingService,
+    StripeService,
+    PaymentsService,
+    FeeScheduleService,
+    PaymentGateService,
+  ],
 })
 export class BillingModule {}

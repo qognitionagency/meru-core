@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
@@ -21,6 +22,9 @@ import {
   EntityType,
   UniversalEntity,
 } from '../crm/entities/universal-entity.entity';
+import { AuditService } from '../audit/audit.service';
+import { AuditAction, AuditSeverity } from '../audit/entities/audit-log.entity';
+import type { Actor } from '../common/access';
 
 /**
  * The firm's receivables ledger — what its clients owe it for services.
@@ -53,6 +57,8 @@ import {
  */
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     @InjectRepository(Payment)
     private readonly paymentRepo: Repository<Payment>,
@@ -64,7 +70,29 @@ export class PaymentsService {
     // Used only by {@link resolveClientUserId} and {@link clientIdsForRead}.
     @InjectDataSource()
     private readonly dataSource: DataSource,
+    // Simulation finding 5: raising and settling a charge wrote no audit row.
+    private readonly audit: AuditService,
   ) {}
+
+  /**
+   * One audit row for a committed ledger write, best-effort: the row has
+   * already been saved, so a failed audit write is logged as an error rather
+   * than failing a request the caller would retry into a duplicate charge.
+   * Ids, direction, amount in minor units, currency and status only.
+   *
+   * Tenant scope: written under the caller's own `tenantId` (from the JWT);
+   * `audit_logs` is tenant-scoped under RLS.
+   */
+  private async auditWrite(row: Parameters<AuditService['logEvent']>[0]): Promise<void> {
+    try {
+      await this.audit.logEvent(row);
+    } catch (err) {
+      this.logger.error(
+        `Audit row failed for payment ${row.entityId} (${String(row.context?.event)}): ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
+  }
 
   /** `bigint` arrives as a string. Expose a number, and never compute on it. */
   private present(p: Payment) {
@@ -222,18 +250,25 @@ export class PaymentsService {
    * it refuse a staff `users.id` here: a read of rows stored under that id
    * reveals nothing a staff caller cannot already list unfiltered.
    *
-   * **Staff only.** Called solely when `forceClientId` is null, i.e. the
-   * caller has tenant-wide reach (`PaymentsController.clientScope`). A
-   * client-scoped caller's filter is their own id and is never resolved or
-   * widened from the query.
+   * **Never with a client's query value.** On the ledger read it is called
+   * solely when `forceClientId` is null, i.e. the caller has tenant-wide reach
+   * (`PaymentsController.clientScope`); a client-scoped caller's filter is
+   * their own id and is never resolved or widened from the query. The other
+   * callers (`PaymentGateService`, `DocumentGenerationService`) pass the
+   * client reference stored on a record the caller was already allowed to
+   * reach.
    *
    * Tenant scope: both lookups name `tenantId` explicitly (`users` by
    * `{ id, tenantId }` and by `u."tenantId"`, `universal_entities` by
    * `{ id, tenantId, type: person }`), on top of RLS on the connection. A
    * person id from another tenant therefore resolves to nothing, and the
    * `IN` filter the caller builds stays under `p."tenantId" = :tenantId`.
+   *
+   * Public (ADR 0030 D2) so the payment gate and document generation resolve
+   * a client the same way the ledger the UI shows does. Both pass an id read
+   * from a STORED record, never one taken from a request.
    */
-  private async clientIdsForRead(
+  async clientIdsForRead(
     tenantId: string,
     clientId: string,
   ): Promise<string[]> {
@@ -417,7 +452,7 @@ export class PaymentsService {
    * registration fee has no client and must not be attributed to whichever
    * applicant was handy.
    */
-  async create(tenantId: string, dto: CreatePaymentDto) {
+  async create(tenantId: string, dto: CreatePaymentDto, actor?: Actor | null) {
     const direction = dto.direction ?? PaymentDirection.INBOUND;
 
     if (direction === PaymentDirection.INBOUND && !dto.clientId) {
@@ -454,7 +489,26 @@ export class PaymentsService {
       feeKind: dto.feeKind ?? null,
       status: PaymentStatus.PENDING,
     });
-    return this.present(await this.paymentRepo.save(payment));
+    const saved = await this.paymentRepo.save(payment);
+    await this.auditWrite({
+      tenantId,
+      userId: actor?.id ?? 'unknown',
+      action: AuditAction.CREATE,
+      entityType: 'payment',
+      entityId: saved.id,
+      severity: AuditSeverity.INFO,
+      description: `Raised ${saved.direction} charge`,
+      afterState: {
+        direction: saved.direction,
+        status: saved.status,
+        amountMinor: Number(saved.amountMinor),
+        currency: saved.currency,
+        entityId: saved.entityId ?? null,
+        clientId: saved.clientId ?? null,
+      },
+      context: { event: 'payment.raised' },
+    });
+    return this.present(saved);
   }
 
   /**
@@ -465,7 +519,12 @@ export class PaymentsService {
    * "paid → pending" is not a correction, it is a lost audit trail. Reversing
    * a settled payment is a refund, which is its own row-state, not an edit.
    */
-  async settle(tenantId: string, id: string, dto: SettlePaymentDto) {
+  async settle(
+    tenantId: string,
+    id: string,
+    dto: SettlePaymentDto,
+    actor?: Actor | null,
+  ) {
     const payment = await this.paymentRepo.findOne({ where: { tenantId, id } });
     if (!payment) throw new NotFoundException('Payment not found');
 
@@ -494,6 +553,7 @@ export class PaymentsService {
       );
     }
 
+    const statusBefore = payment.status;
     payment.status = dto.status;
     payment.paidAt =
       dto.status === PaymentStatus.PAID
@@ -508,6 +568,20 @@ export class PaymentsService {
     };
     if (dto.reference !== undefined) payment.reference = dto.reference;
 
-    return this.present(await this.paymentRepo.save(payment));
+    const saved = await this.paymentRepo.save(payment);
+    await this.auditWrite({
+      tenantId,
+      userId: actor?.id ?? 'unknown',
+      action: AuditAction.UPDATE,
+      entityType: 'payment',
+      entityId: id,
+      severity: AuditSeverity.INFO,
+      description: `Charge moved from ${statusBefore} to ${saved.status}`,
+      beforeState: { status: statusBefore },
+      afterState: { status: saved.status, paidAt: saved.paidAt ?? null },
+      // `method` is the firm's own free-text label; the note is not copied.
+      context: { event: 'payment.settled', method: dto.method ?? null },
+    });
+    return this.present(saved);
   }
 }

@@ -305,7 +305,11 @@ export class PaymentsController {
     @Request() req: AuthenticatedRequest,
     @Body() dto: CreatePaymentDto,
   ) {
-    return this.paymentsService.create(req.user.tenantId, dto);
+    // Actor for the audit row (simulation finding 5), from the JWT.
+    return this.paymentsService.create(req.user.tenantId, dto, {
+      id: req.user.id,
+      roles: req.user.roles ?? [],
+    });
   }
 
   @Patch(':id/settle')
@@ -333,6 +337,9 @@ export class PaymentsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SettlePaymentDto,
   ) {
-    return this.paymentsService.settle(req.user.tenantId, id, dto);
+    return this.paymentsService.settle(req.user.tenantId, id, dto, {
+      id: req.user.id,
+      roles: req.user.roles ?? [],
+    });
   }
 }

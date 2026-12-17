@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { CrmAccessService } from '../crm/crm-access.service';
 import { WorkflowEngineService } from './workflow.service';
+import { PaymentGateService } from '../billing/payment-gate.service';
 import { WorkflowController } from './workflow.controller';
 import { InstanceStatus } from './entities/workflow-instance.entity';
 import { PlatformRole } from '../iam/enums/platform-role.enum';
@@ -60,7 +61,15 @@ describe('WorkflowEngineService.transition — sign-off gate (ADR 0027)', () => 
 
     const instanceRepo = { findOne: async () => instance };
     const transitionRepo = { findOne: async () => transition };
-    const feeScheduleService = { arrearsBlocking: async () => [] };
+    // ADR 0030: the payment gate took FeeScheduleService's slot. A real gate
+    // over no pack: nothing is gated, and nothing is read from payments.
+    const paymentGate = new PaymentGateService(
+      {} as any,
+      { forVertical: async () => null } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
     const queryRunner = {
       connect: async () => undefined,
       startTransaction: async () => undefined,
@@ -91,7 +100,7 @@ describe('WorkflowEngineService.transition — sign-off gate (ADR 0027)', () => 
       unused, // documentHubService
       unused, // notificationsService
       unused, // taskService
-      feeScheduleService as any,
+      paymentGate,
       unused, // rules
       auditService as any,
       usersRepo as any,

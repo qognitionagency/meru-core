@@ -32,7 +32,7 @@ describe('WorkflowEngineService — instance ownership uses the CRM rule', () =>
       unused, // documentHubService
       unused, // notificationsService
       unused, // taskService
-      unused, // feeScheduleService
+      unused, // paymentGate (ADR 0030; was feeScheduleService)
       unused, // rules
       unused, // auditService
       unused, // usersRepo

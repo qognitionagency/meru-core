@@ -1,4 +1,5 @@
 import { WorkflowEngineService } from './workflow.service';
+import { PaymentGateService } from '../billing/payment-gate.service';
 import { CrmAccessService } from '../crm/crm-access.service';
 import { InstanceStatus } from './entities/workflow-instance.entity';
 import { SYSTEM_ACTOR } from '../common/access';
@@ -15,7 +16,7 @@ import { PlatformRole } from '../iam/enums/platform-role.enum';
  * `permissions.roles`. This suite pins the fix directly against
  * `WorkflowEngineService.transition`, deliberately not through a full Nest DI
  * harness: `transition()` touches `instanceRepo`, `transitionRepo`,
- * `feeScheduleService`, `dataSource` and `auditService`; the other eight
+ * `paymentGate`, `dataSource` and `auditService`; the other eight
  * constructor dependencies are unused stubs, the same approach
  * `workflow-list-scoping.spec.ts` takes.
  */
@@ -53,9 +54,15 @@ describe('WorkflowEngineService.transition — automated attribution & audit (AD
     const transitionRepo = {
       findOne: async () => transition,
     };
-    const feeScheduleService = {
-      arrearsBlocking: async () => [],
-    };
+    // ADR 0030: the payment gate took FeeScheduleService's slot. A real gate
+    // over no pack: nothing is gated, and nothing is read from payments.
+    const paymentGate = new PaymentGateService(
+      {} as any,
+      { forVertical: async () => null } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
     const queryRunner = {
       connect: async () => undefined,
       startTransaction: async () => undefined,
@@ -82,7 +89,7 @@ describe('WorkflowEngineService.transition — automated attribution & audit (AD
       unused, // documentHubService
       unused, // notificationsService
       unused, // taskService
-      feeScheduleService as any,
+      paymentGate,
       unused, // rules
       auditService as any,
       unused, // usersRepo

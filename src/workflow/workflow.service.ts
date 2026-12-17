@@ -50,7 +50,10 @@ import {
   NotificationCategory,
 } from '../notifications/entities/notification.entity';
 import { TaskService, CreateTaskDto } from '../tasks/task.service';
-import { FeeScheduleService } from '../billing/fee-schedule.service';
+import {
+  PaymentGateService,
+  type PaymentGateOverrideRecord,
+} from '../billing/payment-gate.service';
 import { RuleEvaluatorService } from '../rules/rule-evaluator.service';
 import { User } from '../iam/entities/user.entity';
 
@@ -95,6 +98,13 @@ export interface TransitionRequest {
    * acting is a platform operator.
    */
   impersonatedBy?: UserPayload['impersonatedBy'];
+  /**
+   * ADR 0030 D5 — a `firm_admin`'s waiver of the payment gate for this one
+   * transition. Refused (403) from anyone else, whether or not the gate would
+   * have blocked; audited CRITICAL before the move when it is used. Never
+   * stored on the instance.
+   */
+  paymentGateOverride?: { reason: string } | null;
   context?: Record<string, any>;
 }
 
@@ -145,8 +155,11 @@ export class WorkflowEngineService {
     private documentHubService: DocumentHubService,
     private notificationsService: NotificationsService,
     private taskService: TaskService,
-    @Inject(forwardRef(() => FeeScheduleService))
-    private feeScheduleService: FeeScheduleService,
+    // ADR 0030 — the payment gate. Took the slot FeeScheduleService held: the
+    // gate's only use of it here was `arrearsBlocking`, which the gate now
+    // calls itself as one of its two inputs.
+    @Inject(forwardRef(() => PaymentGateService))
+    private paymentGate: PaymentGateService,
     private readonly rules: RuleEvaluatorService,
     private readonly auditService: AuditService,
     // ADR 0027 — the sign-off gate's live `practitionerCredential` read.
@@ -595,31 +608,66 @@ export class WorkflowEngineService {
       }
     }
 
-    // The payment gate — "case freeze on non-payment" (parity map §5.1).
+    // The payment gate — ADR 0030. One function decides it for this path and
+    // for the PATCH stage write (`CrmService.updateEntity`), so the two
+    // cannot disagree. The pack declares which steps are gated (a step's
+    // `paymentGate`, or a `paymentPlans[]` entry with
+    // `blockProgressOnArrears` — the rule that used to be called directly
+    // here). Keyed on the state being LEFT; the state's `name` is the pack
+    // step id it was materialised from. 409 `MER-RES-0006` when blocked
+    // (was 400), 503 `MER-SRV-0005` when it cannot be evaluated.
     //
-    // The pack's `paymentPlans[].blockProgressOnArrears` declares it and WF
-    // enforces it here, keyed on the state being *left*: a stage-gated portion
-    // is due at a step, so progress past that step is what the arrears block.
-    // Silent unless a plan opts in, so a firm that never asked for frozen
-    // cases cannot have its workflows stopped by someone authoring a fee
-    // schedule.
-    //
-    // This relies on the workflow state's `name` being the pack step id it was
-    // built from. Where a workflow was created by hand with unrelated state
-    // names, no portion will match and the gate is inert rather than wrong.
-    const blocking = await this.feeScheduleService.arrearsBlocking(
-      instance.tenantId,
-      instance.vertical ?? null,
-      instance.entityId,
-      instance.currentState.name,
-    );
-    if (blocking.length) {
-      const total = blocking.reduce((sum, p) => sum + Number(p.amountMinor), 0);
-      throw new BadRequestException(
-        `Cannot progress past '${instance.currentState.name}': ` +
-          `${blocking.length} payment(s) totalling ${total} ${blocking[0].currency} ` +
-          `(minor units) are outstanding at this step.`,
+    // Tenant scope: the binding and the gate's reads all name
+    // `instance.tenantId` (see PaymentGateService), the record load below
+    // filters `{ id, tenantId }`, and everything runs under RLS. The record
+    // is loaded only when the pack binds this entity type — never for GRC,
+    // so a GRC transition reads neither the record nor `payments`.
+    let gateOverride: PaymentGateOverrideRecord | null = null;
+    {
+      const actor = {
+        id: request.userId,
+        roles: request.userRoles ?? [],
+        email: request.userEmail,
+        impersonatedBy: request.impersonatedBy,
+      };
+      this.paymentGate.assertOverrideAllowed(
+        actor,
+        request.paymentGateOverride ?? null,
       );
+      const vertical = instance.vertical ?? null;
+      const entityType = instance.entityType ?? instance.workflow?.entityType;
+      const binding = await this.paymentGate.bindingFor(vertical, entityType);
+
+      let record: { id: string; type: string } | null = instance.entityId
+        ? { id: instance.entityId, type: entityType }
+        : null;
+      let clientRef: unknown;
+      if (binding && instance.entityId) {
+        const loaded = await this.entityRepo.findOne({
+          where: { id: instance.entityId, tenantId: instance.tenantId },
+        });
+        record = loaded ? { id: loaded.id, type: loaded.type } : null;
+        clientRef = binding.clientAttribute
+          ? PaymentGateService.readAttribute(
+              loaded?.verticalAttributes,
+              binding.clientAttribute,
+            )
+          : undefined;
+      }
+
+      gateOverride = await this.paymentGate.assertMayLeaveStage({
+        tenantId: instance.tenantId,
+        vertical,
+        path: 'workflow',
+        record,
+        entityType,
+        fromStage: instance.currentState.name,
+        toStage: transition.toState.name,
+        clientRefsBefore: [clientRef],
+        clientRefsAfter: [clientRef],
+        actor,
+        override: request.paymentGateOverride ?? null,
+      });
     }
 
     // ADR 0018 §4, Anton's secops review — an automated transition has no
@@ -674,7 +722,12 @@ export class WorkflowEngineService {
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
-    let updatedInstance: WorkflowInstance;
+    let updatedInstance!: WorkflowInstance;
+    // ADR 0030 D5 / Owen's FIX item 6: whether the state change landed, for
+    // the override's outcome row below. `committed` rather than "no error",
+    // because `executeActions` runs after the commit and can still throw.
+    let committed = false;
+    let failure: unknown = null;
 
     try {
       // Update context
@@ -736,6 +789,7 @@ export class WorkflowEngineService {
       });
 
       await queryRunner.commitTransaction();
+      committed = true;
 
       // Execute actions
       await this.executeActions(transition.actions, instance);
@@ -749,11 +803,20 @@ export class WorkflowEngineService {
         request.tenantId,
       );
     } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
+      if (!committed) await queryRunner.rollbackTransaction();
+      failure = error;
     } finally {
       await queryRunner.release();
     }
+
+    // Written after `release()` for the same pool-of-one reason as the
+    // human-transition audit row below. Best-effort: the strict request row
+    // was written before the transaction.
+    if (gateOverride) {
+      if (committed) await gateOverride.applied();
+      else await gateOverride.notApplied(failure);
+    }
+    if (failure) throw failure;
 
     // A human-triggered transition writes its own audit entry — the
     // automated path above already wrote one, before the transaction, and

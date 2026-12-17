@@ -279,6 +279,8 @@ export class WorkflowController {
       // From the signed `imp` claim (JwtStrategy). A sign-off transition
       // refuses an impersonation session; see TransitionRequest.
       impersonatedBy: req.user.impersonatedBy,
+      // ADR 0030 D5 — firm_admin only; checked in PaymentGateService.
+      paymentGateOverride: dto.paymentGateOverride ?? null,
       context: dto.context,
     });
     return instance;

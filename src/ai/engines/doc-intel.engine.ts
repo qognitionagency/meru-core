@@ -182,10 +182,6 @@ const EXTRACTION_SPECS: Record<DocumentKind, string[]> = {
 export class DocIntelEngine {
   private readonly logger = new Logger(DocIntelEngine.name);
 
-  // SHA-256 hashes only — no document content stored in memory.
-  // Production: persist to Redis or a dedicated table for cross-session dedup.
-  private readonly seenHashes = new Set<string>();
-
   /**
    * Data residency, not just wiring.
    *
@@ -206,17 +202,19 @@ export class DocIntelEngine {
     const startMs = Date.now();
     const fraudSignals: FraudSignal[] = [];
 
-    // 1. Content hash — privacy-preserved duplicate detection
+    // 1. Content hash, returned to the caller for their own records only.
+    //
+    // There is deliberately no "seen before" check here. A process-wide set
+    // of every hash used to raise `duplicate_document` ("cross-tenant
+    // duplicate detected") when a hash came round again, which told one firm
+    // that another firm on the platform held the same passport — a
+    // cross-tenant oracle (ADR 0028 C11, §7 row 42). It was not a real
+    // duplicate check either: empty after every restart and different on
+    // every instance. A per-firm duplicate check, if wanted, needs a
+    // persisted tenant-keyed store and its own decision about whether one
+    // client may learn of another's upload. Spec:
+    // doc-intel-cross-tenant.spec.ts.
     const contentHash = this.hashContent(request);
-    if (this.seenHashes.has(contentHash)) {
-      fraudSignals.push({
-        type: 'duplicate_document',
-        severity: 'high',
-        details:
-          'Identical document content previously submitted (cross-tenant duplicate detected)',
-      });
-    }
-    this.seenHashes.add(contentHash);
 
     // 2. EXIF / format checks
     fraudSignals.push(...this.checkExifAnomalies(request));

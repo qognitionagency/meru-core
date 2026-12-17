@@ -12,6 +12,7 @@ import { forgetVerticalPackSummaries } from './country-pack';
 import { compileCondition } from '../../workflow/services/pack-condition';
 import { TenantContext } from '../../core/tenancy/tenant-context';
 import { isKnownRegistrationScheme } from './registration-formats';
+import { unprintedRequirements } from '../../documents/template-printing';
 
 /**
  * ADR 0035 D14: the pack section the firm setup wizard reads. Persisted by
@@ -134,7 +135,7 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
    * to match on, and "AE speaks Arabic and English" is a statement about AE,
    * not an addition to the vertical's list.
    */
-  static merge<T extends Record<string, unknown>>(base: T, overlay: T): T {
+  static merge<T extends Record<string, unknown>>(base: T, overlay: T, at = ''): T {
     const out: Record<string, unknown> = { ...base };
 
     for (const [key, value] of Object.entries(overlay)) {
@@ -142,7 +143,7 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
       const existing = out[key];
 
       if (Array.isArray(value) && Array.isArray(existing)) {
-        out[key] = ConfigPackLoaderService.mergeArrays(existing, value);
+        out[key] = ConfigPackLoaderService.mergeArrays(existing, value, at ? `${at}.${key}` : key);
       } else if (
         value &&
         typeof value === 'object' &&
@@ -154,6 +155,7 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         out[key] = ConfigPackLoaderService.merge(
           existing as Record<string, unknown>,
           value as Record<string, unknown>,
+          at ? `${at}.${key}` : key,
         );
       } else {
         out[key] = value;
@@ -481,6 +483,28 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
   }
 
   /**
+   * ADR 0035 D4a: a template that requires a `tenant.profile.registration.*`
+   * and prints it nowhere fails the pack load. Always an authoring error (AU
+   * 2.15.0 was in this state). Generation keeps the same check as a backstop
+   * (`templatePrintingProblem`), plus the GST rule, which is not a load error
+   * because the base pack is legitimately incomplete until an overlay declares
+   * its scheme.
+   */
+  static unprintedRegistrationTemplates(pack: { documentTemplates?: unknown[] }): string[] {
+    const problems: string[] = [];
+    for (const t of (pack.documentTemplates ?? []) as Array<{ key?: string; requires?: string[]; requiresTrue?: string[] }>) {
+      const missing = unprintedRequirements(t);
+      if (missing.length) {
+        problems.push(
+          `documentTemplates[${t.key}] requires ${missing.join(', ')} but prints it nowhere ` +
+            '(header, footer, blocks or file name); a document must show a registration it depends on.',
+        );
+      }
+    }
+    return problems;
+  }
+
+  /**
    * ADR 0035 D4/D14: every `firmSetup.registrationSchemes[].scheme` must name
    * a format core holds, once. A scheme with no format would let a firm save
    * any string as its business number and print it on an invoice.
@@ -564,38 +588,61 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
     return null;
   }
 
-  private static mergeArrays(base: unknown[], overlay: unknown[]): unknown[] {
+  /**
+   * ADR 0035 D4a (A2): base elements are never collapsed. Before this, the
+   * base pass keyed every element by identity into a map, so two base blocks
+   * of one `type` became one (the last), even when the overlay said nothing
+   * about them: an empty overlay `blocks` array printed the tax invoice's
+   * "Total" twice and lost "Issued to".
+   * - An empty overlay array returns the base unchanged.
+   * - An overlay element with no identity: the overlay replaces the array.
+   * - An overlay element whose identity the base holds once merges into it,
+   *   in place; one the base does not hold is appended.
+   * - An overlay element whose identity the base holds more than once fails
+   *   the pack load ("ambiguous identity"): the overlay cannot say which one
+   *   it means, and guessing is how the collapse happened.
+   * Base elements with no identity keep their place.
+   */
+  private static mergeArrays(base: unknown[], overlay: unknown[], at = ''): unknown[] {
+    if (overlay.length === 0) return [...base];
     // Scalars, or objects with nothing to match on: the overlay is the answer.
     if (overlay.some((i) => ConfigPackLoaderService.identityOf(i) === null)) {
       return overlay;
     }
 
-    const byIdentity = new Map<string, unknown>();
-    const order: string[] = [];
-
-    for (const item of base) {
+    const out: unknown[] = [...base];
+    const positions = new Map<string, number[]>();
+    base.forEach((item, i) => {
       const id = ConfigPackLoaderService.identityOf(item);
-      if (!id) continue;
-      byIdentity.set(id, item);
-      order.push(id);
-    }
+      if (id) positions.set(id, [...(positions.get(id) ?? []), i]);
+    });
 
     for (const item of overlay) {
       const id = ConfigPackLoaderService.identityOf(item)!;
-      const existing = byIdentity.get(id);
-      byIdentity.set(
-        id,
-        existing && typeof existing === 'object'
-          ? ConfigPackLoaderService.merge(
-              existing as Record<string, unknown>,
-              item as Record<string, unknown>,
-            )
-          : item,
-      );
-      if (!order.includes(id)) order.push(id);
+      const hits = positions.get(id) ?? [];
+      if (hits.length > 1) {
+        throw new Error(
+          `ambiguous identity ${id}${at ? ` in ${at}` : ''}: the base holds it ${hits.length} times, ` +
+            'so an overlay element naming it cannot say which one it means. Remove that overlay element, ' +
+            'or replace the whole parent object (ADR 0035 D4a).',
+        );
+      }
+      if (hits.length === 1) {
+        const existing = out[hits[0]];
+        out[hits[0]] =
+          existing && typeof existing === 'object'
+            ? ConfigPackLoaderService.merge(
+                existing as Record<string, unknown>,
+                item as Record<string, unknown>,
+                `${at}[${id}]`,
+              )
+            : item;
+      } else {
+        positions.set(id, [out.length]);
+        out.push(item);
+      }
     }
-
-    return order.map((id) => byIdentity.get(id));
+    return out;
   }
 
   /**
@@ -745,6 +792,15 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         );
         if (unknownSchemes.length) {
           report.errors.push(`${file}: ${unknownSchemes.join('; ')}`);
+          continue;
+        }
+
+        // ADR 0035 D4a: a template requiring a registration it never prints.
+        const unprinted = ConfigPackLoaderService.unprintedRegistrationTemplates(
+          result.data,
+        );
+        if (unprinted.length) {
+          report.errors.push(`${file}: ${unprinted.join('; ')}`);
           continue;
         }
 

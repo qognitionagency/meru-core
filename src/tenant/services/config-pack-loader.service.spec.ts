@@ -1010,3 +1010,91 @@ describe('ConfigPackLoaderService.undeclaredConditionVariables', () => {
     warn.mockRestore();
   });
 });
+
+/**
+ * ADR 0035 D4a (A2): `mergeArrays` must never collapse base elements that share
+ * an identity. Measured 2026-12-18: an empty overlay `blocks` array, or an
+ * overlay block naming a type the base uses twice, mapped every same-type base
+ * block onto the last one, so the base tax invoice printed "Total" twice and
+ * lost its "Issued to" block.
+ */
+describe('ConfigPackLoaderService.merge: arrays whose base repeats an identity (ADR 0035 D4a)', () => {
+  const base = {
+    documentTemplates: [
+      {
+        key: 'tax_invoice',
+        label: 'Tax invoice',
+        blocks: [
+          { type: 'heading', text: 'Tax invoice' },
+          { type: 'keyValue', rows: [{ label: 'Issued to', value: '{{client.fullName}}' }] },
+          { type: 'table', columns: [] },
+          { type: 'keyValue', rows: [{ label: 'Total', value: '{{paymentsTotal}}' }] },
+        ],
+      },
+    ],
+  };
+  const merged = (overlay: Record<string, unknown>) =>
+    ConfigPackLoaderService.merge(base as Record<string, unknown>, overlay) as typeof base;
+
+  it('an empty overlay array returns the base unchanged', () => {
+    const out = merged({ documentTemplates: [{ key: 'tax_invoice', blocks: [] }] });
+    expect(out.documentTemplates[0].blocks).toEqual(base.documentTemplates[0].blocks);
+  });
+
+  it('an overlay that sends no blocks key keeps the base blocks (the AU header case)', () => {
+    const out = merged({ documentTemplates: [{ key: 'tax_invoice', header: 'ABN {{x}}' }] });
+    expect(out.documentTemplates[0].blocks).toEqual(base.documentTemplates[0].blocks);
+    expect((out.documentTemplates[0] as any).header).toBe('ABN {{x}}');
+  });
+
+  it('an overlay element naming an identity the base holds twice fails the load ("ambiguous identity")', () => {
+    expect(() =>
+      merged({ documentTemplates: [{ key: 'tax_invoice', blocks: [{ type: 'keyValue', rows: [] }] }] }),
+    ).toThrow(/ambiguous identity.*type:keyValue/);
+  });
+
+  it('an overlay element naming an identity the base holds once still merges into it, in place', () => {
+    const out = merged({ documentTemplates: [{ key: 'tax_invoice', blocks: [{ type: 'heading', text: 'Invoice' }] }] });
+    expect(out.documentTemplates[0].blocks.map((b: any) => b.text ?? b.type)).toEqual([
+      'Invoice',
+      'keyValue',
+      'table',
+      'keyValue',
+    ]);
+    expect(out.documentTemplates[0].blocks[1]).toEqual(base.documentTemplates[0].blocks[1]);
+    expect(out.documentTemplates[0].blocks[3]).toEqual(base.documentTemplates[0].blocks[3]);
+  });
+
+  it('a new identity is appended, and the base is never mutated', () => {
+    const snapshot = JSON.stringify(base);
+    const out = merged({ documentTemplates: [{ key: 'tax_invoice', blocks: [{ type: 'signature' }] }] });
+    expect(out.documentTemplates[0].blocks).toHaveLength(5);
+    expect(JSON.stringify(base)).toBe(snapshot);
+  });
+
+  it('every shipped pack resolves, and every base template keeps its blocks unless the overlay replaced the template', () => {
+    const packsDir = path.resolve(__dirname, '../../../packages/config-packs');
+    const raws = new Map<string, any>();
+    for (const d of ['verticals', 'countries']) {
+      for (const f of fs.readdirSync(path.join(packsDir, d))) {
+        const r = JSON.parse(fs.readFileSync(path.join(packsDir, d, f), 'utf-8'));
+        raws.set(r.code, r);
+      }
+    }
+    for (const raw of raws.values()) {
+      if (typeof raw.extends !== 'string') continue;
+      const parent = raws.get(raw.extends);
+      const out = ConfigPackLoaderService.merge(parent, raw) as any;
+      for (const t of parent.documentTemplates ?? []) {
+        const overlayT = (raw.documentTemplates ?? []).find((x: any) => x.key === t.key);
+        if (overlayT?.blocks !== undefined) continue;
+        const resolved = out.documentTemplates.find((x: any) => x.key === t.key);
+        expect({ pack: raw.code, template: t.key, blocks: resolved.blocks }).toEqual({
+          pack: raw.code,
+          template: t.key,
+          blocks: t.blocks,
+        });
+      }
+    }
+  });
+});

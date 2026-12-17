@@ -15,6 +15,18 @@ import { DocumentsService } from './documents.service';
 import { DocumentAccessService } from './document-access.service';
 import type { Actor } from '../common/access';
 import { MeruErrorCode } from '../common/types';
+import {
+  PROFILE_PREFIX,
+  REGISTRATION_PREFIX,
+  placeholderPattern,
+  registrationDeclared,
+  registrationDocumentsAllowed,
+  templatePrintingProblem,
+} from './template-printing';
+
+// Re-exported: callers and specs have imported these from here since slice 1.
+export { templatePrintingProblem, unprintedRequirements } from './template-printing';
+export type { TemplatePrintingReason } from './template-printing';
 
 /** One block of a pack-authored document. Mirrors DocumentBlockSchema. */
 export interface DocumentBlock {
@@ -174,19 +186,34 @@ export class DocumentGenerationService {
       );
     }
 
-    // Owen 2026-12-18: a template that requires a firm registration must also
-    // print it. Requiring a number it never shows produces a document (a "Tax
-    // invoice", say) that claims a status it does not evidence. Checked before
-    // any data is read: this is the pack's fault, and the firm cannot fix it.
-    const notPrinted = unprintedRequirements(template);
-    if (notPrinted.length) {
+    // ADR 0035 D4a: a template must print every registration it requires, and
+    // one that asks whether the firm is GST-registered must require AND print
+    // a registration. Otherwise the document claims a tax status it does not
+    // evidence. Checked before any data is read: this is the pack's fault, and
+    // the firm cannot fix it.
+    const printing = templatePrintingProblem(template);
+    if (printing) {
       throw new ConflictException({
         code: MeruErrorCode.DOCUMENT_TEMPLATE_NOT_PRINTED,
         message:
-          `Cannot generate '${template.label}': the template requires a registration ` +
-          'number that it does not print, so the document is not produced. ' +
-          'This is a fault in the template, not in the firm\'s details.',
-        details: { templateKey: template.key, notPrinted },
+          printing.reason === 'no_registration_declared'
+            ? `Cannot generate '${template.label}': no registration number is declared for this ` +
+              "firm's country on this document, so it is not produced. This is a gap in the " +
+              "template, not in the firm's details."
+            : `Cannot generate '${template.label}': the template requires a registration ` +
+              'number that it does not print, so the document is not produced. ' +
+              "This is a fault in the template, not in the firm's details.",
+        details: { templateKey: template.key, reason: printing.reason, notPrinted: printing.notPrinted },
+      });
+    }
+    // The per-environment switch (`REGISTRATION_DOCUMENTS`, ADR 0035 Q11).
+    if (registrationDeclared(template) && !registrationDocumentsAllowed()) {
+      throw new ConflictException({
+        code: MeruErrorCode.DOCUMENT_TEMPLATE_NOT_PRINTED,
+        message:
+          `Cannot generate '${template.label}': documents that print a firm registration ` +
+          'are not switched on for this environment.',
+        details: { templateKey: template.key, reason: 'registration_documents_off', notPrinted: [] },
       });
     }
 
@@ -936,14 +963,6 @@ function drawHeader(
   state.y -= 10;
 }
 
-/**
- * `{{ path }}`. `-` is allowed in a segment because registration schemes are
- * keyed `AU-ABN`; without it `{{tenant.profile.registration.AU-ABN}}` matched
- * nothing and was printed as literal braces (found 2026-12-18).
- */
-function placeholderPattern(): RegExp {
-  return /\{\{\s*([\w.[\]-]+)\s*\}\}/g;
-}
 
 /**
  * Replace `{{path}}` with values from the context.
@@ -969,30 +988,6 @@ export function substitute(
 }
 
 /** `a.b[0].c` against a plain object. Returns undefined for any missing hop. */
-const PROFILE_PREFIX = 'tenant.profile.';
-const REGISTRATION_PREFIX = 'tenant.profile.registration.';
-
-/**
- * Registrations a template requires (`requires` or `requiresTrue`) but never
- * prints as a `{{placeholder}}` anywhere else in the template (blocks, header,
- * footer, file name). Owen 2026-12-18: such a template is refused, interim
- * until Kyle rules how a registration is printed. Mechanical: the template is
- * walked as JSON, so a placeholder in any rendered string counts.
- */
-export function unprintedRequirements(template: DocumentTemplate): string[] {
-  const { requires, requiresTrue, ...printable } = template;
-  const printed = new Set<string>();
-  const walk = (v: unknown): void => {
-    if (typeof v === 'string') {
-      for (const m of v.matchAll(placeholderPattern())) printed.add(m[1]);
-    } else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-  };
-  walk(printable);
-  return [...new Set([...(requires ?? []), ...(requiresTrue ?? [])])].filter(
-    (p) => p.startsWith(REGISTRATION_PREFIX) && !printed.has(p),
-  );
-}
 
 /**
  * `tenant.profile.*` for a template (ADR 0035 D4). Absent values stay absent

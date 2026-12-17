@@ -2,7 +2,7 @@
   "code": "immigration",
   "name": "Immigration Practice Management",
   "description": "Shared immigration vocabulary — every country overlay inherits this.",
-  "version": "2.13.0",
+  "version": "2.14.0",
   "vertical": "immigration",
   "locales": [
     "en"
@@ -2912,7 +2912,9 @@
       "footer": "{{tenant.name}}   ·   Prepared {{today}}",
       "requires": [
         "client.fullName",
-        "paymentsTotal"
+        "paymentsTotal",
+        "client.recordNumber",
+        "client.attributes.visaSubclass"
       ],
       "blocks": [
         {
@@ -2950,11 +2952,11 @@
             },
             {
               "label": "Matter reference",
-              "value": "{{client.id}}"
+              "value": "{{client.recordNumber}}"
             },
             {
               "label": "Visa subclass",
-              "value": "{{client.attributes.matter.subclass}}"
+              "value": "{{client.attributes.visaSubclass}}"
             }
           ]
         },
@@ -3072,7 +3074,7 @@
             },
             {
               "label": "Matter reference",
-              "value": "{{client.id}}"
+              "value": "{{client.recordNumber}}"
             }
           ]
         },
@@ -3166,7 +3168,7 @@
             },
             {
               "label": "Visa subclass",
-              "value": "{{client.attributes.matter.subclass}}"
+              "value": "{{client.attributes.visaSubclass}}"
             },
             {
               "label": "Department reference",
@@ -3224,11 +3226,11 @@
             },
             {
               "label": "Matter reference",
-              "value": "{{client.id}}"
+              "value": "{{client.recordNumber}}"
             },
             {
               "label": "Visa subclass",
-              "value": "{{client.attributes.matter.subclass}}"
+              "value": "{{client.attributes.visaSubclass}}"
             }
           ]
         },

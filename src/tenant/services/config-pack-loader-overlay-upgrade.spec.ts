@@ -63,3 +63,42 @@ describe('ConfigPackLoaderService — immigration overlays carry the 2.11.0 base
     },
   );
 });
+
+/**
+ * Dev browser run (2026-12-17): the shipped document templates printed the
+ * record's raw id and read a subclass key nothing writes. Fixed in the BASE
+ * pack (2.14.0), so every immigration overlay is bumped too: seeded at the
+ * versions loaded on dev that day, a reload must upgrade all five rows and
+ * store the corrected templates.
+ */
+describe('ConfigPackLoaderService — the corrected document templates reach every immigration pack', () => {
+  const LOADED_ON_DEV: Record<string, string> = {
+    immigration: '2.13.0',
+    'au-immigration': '2.11.0',
+    'ca-immigration': '2.7.0',
+    'uk-immigration': '2.7.0',
+    'nz-immigration': '2.7.0',
+  };
+
+  it.each(Object.keys(LOADED_ON_DEV))('%s is upgraded and stores the corrected cost agreement', async (code) => {
+    const rows = new Map<string, Record<string, any>>(
+      Object.entries(LOADED_ON_DEV).map(([c, version]) => [c, { code: c, version, schema: {} }]),
+    );
+    const repo = {
+      findOne: async ({ where }: any) => (rows.has(where.code) ? { ...rows.get(where.code)! } : null),
+      create: (x: any) => ({ ...x }),
+      save: async (x: any) => (rows.set(x.code, { ...x }), x),
+    };
+    const report = await new ConfigPackLoaderService(repo as any).reload();
+    expect(report.errors).toEqual([]);
+    expect(report.packs.find((p) => p.code === code)).toMatchObject({ outcome: 'upgraded', verified: true });
+    const cost = rows.get(code)!.schema.documentTemplates.find((t: any) => t.key === 'cost_agreement');
+    const values = cost.blocks.filter((b: any) => b.type === 'keyValue').flatMap((b: any) => b.rows);
+    expect(values).toEqual(
+      expect.arrayContaining([
+        { label: 'Matter reference', value: '{{client.recordNumber}}' },
+        { label: 'Visa subclass', value: '{{client.attributes.visaSubclass}}' },
+      ]),
+    );
+  });
+});

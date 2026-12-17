@@ -112,7 +112,7 @@ describe('ConfigPackLoaderService.stageBindingProblems (ADR 0030 D1, D1a)', () =
     ).toEqual([]);
   });
 
-  it('every shipped pack still loads (AU 2.11.0 included)', async () => {
+  it('every shipped pack still loads (AU 2.12.0 included)', async () => {
     const rows = new Map<string, any>();
     const repo = {
       findOne: async ({ where }: any) => rows.get(where.code) ?? null,
@@ -121,7 +121,7 @@ describe('ConfigPackLoaderService.stageBindingProblems (ADR 0030 D1, D1a)', () =
     };
     const report = await new ConfigPackLoaderService(repo as any).reload();
     expect(report.errors).toEqual([]);
-    expect(rows.get('au-immigration')?.version).toBe('2.11.0');
+    expect(rows.get('au-immigration')?.version).toBe('2.12.0');
     expect(rows.size).toBeGreaterThanOrEqual(10);
   });
 

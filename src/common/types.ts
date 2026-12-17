@@ -63,6 +63,13 @@ export enum MeruErrorCode {
   AUTH_API_KEY_EXPIRED = 'MER-AUTH-0007',
   AUTH_FORBIDDEN = 'MER-AUTH-0008',
   AUTH_INSUFFICIENT_ROLE = 'MER-AUTH-0009',
+  /**
+   * A read-only session (an impersonation token) attempted a write. The
+   * number is the one ADR 0028 reserves for its read-only grant sessions
+   * ("non-GET/HEAD with ro → 403 MER-AUTH-0017"); impersonation is the first
+   * such session. `ImpersonationReadOnlyGuard`.
+   */
+  AUTH_READ_ONLY_SESSION = 'MER-AUTH-0017',
 
   // Tenant (MER-TENANT-xxxx)
   TENANT_NOT_FOUND = 'MER-TENANT-0001',
@@ -117,6 +124,11 @@ export enum MeruErrorCode {
   RESOURCE_DELETED = 'MER-RES-0003',
   RESOURCE_LOCKED = 'MER-RES-0004',
   RESOURCE_VERSION_CONFLICT = 'MER-RES-0005',
+  /**
+   * ADR 0030 — a record may not leave a payment-gated stage while charges
+   * are outstanding (or its client is not linked). `PaymentGateService`.
+   */
+  PAYMENT_GATE_BLOCKED = 'MER-RES-0006',
 
   // Rate Limiting (MER-RATE-xxxx)
   RATE_LIMIT_EXCEEDED = 'MER-RATE-0001',
@@ -127,6 +139,12 @@ export enum MeruErrorCode {
   SERVER_UNAVAILABLE = 'MER-SRV-0002',
   SERVER_TIMEOUT = 'MER-SRV-0003',
   SERVER_DATABASE = 'MER-SRV-0004',
+  /**
+   * ADR 0030 — the payment gate could not be evaluated (pack, record, client
+   * ids or payments unreadable), so the stage change was not made. Never
+   * waived by an override.
+   */
+  PAYMENT_GATE_UNAVAILABLE = 'MER-SRV-0005',
 
   // External Services (MER-EXT-xxxx)
   EXTERNAL_SERVICE_ERROR = 'MER-EXT-0001',

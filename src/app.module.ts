@@ -7,6 +7,7 @@ import { MailModule } from './core/mail/mail.module';
 import { TenantAlsMiddleware } from './core/tenancy/tenant-als.middleware';
 import { TenantBindingInterceptor } from './core/tenancy/tenant-binding.interceptor';
 import { GlobalAuthGuard } from './core/auth/global-auth.guard';
+import { ImpersonationReadOnlyGuard } from './iam/guards/impersonation-read-only.guard';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { ScheduleModule } from '@nestjs/schedule';
 import { AppConfigModule } from './config/config.module';
@@ -158,6 +159,11 @@ import { ALL_ENTITIES } from './config/entities';
     // declares @Public(). Same rationale as the interceptor above — auth,
     // like tenancy, admits no opt-in surface.
     { provide: APP_GUARD, useClass: GlobalAuthGuard },
+    // Impersonation is read-only: a non-GET/HEAD/OPTIONS request from an
+    // impersonation token is 403 MER-AUTH-0017. Must stay AFTER
+    // GlobalAuthGuard, which authenticates the bearer and sets req.user.
+    // Global for the same reason as the two above: no opt-in surface.
+    { provide: APP_GUARD, useClass: ImpersonationReadOnlyGuard },
   ],
 })
 export class AppModule implements NestModule {

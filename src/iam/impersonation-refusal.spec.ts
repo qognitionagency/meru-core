@@ -266,6 +266,16 @@ describe('impersonation tokens', () => {
           return { id: 'a' };
         }),
       };
+      // ADR 0023 D14: inviteUser inserts inside a transaction and counts
+      // the actor's recent invite tokens for its rate limit.
+      Object.assign(userRepo, {
+        insert: jest.fn(async (row: any) => userRepo.save(row)),
+        manager: {
+          transaction: async (cb: any) =>
+            cb({ getRepository: (e: any) => (e.name === 'User' ? userRepo : authTokenRepo) }),
+        },
+      });
+      Object.assign(authTokenRepo, { count: jest.fn(async () => 0) });
       const service = new IamService(
         userRepo as any,
         { findOne: jest.fn(async () => ({ id: T, name: 'Acme' })) } as any,
@@ -291,8 +301,12 @@ describe('impersonation tokens', () => {
         { id: ADMIN.id, name: ADMIN.email, impersonatedBy: IMP },
         ADMIN.roles,
       );
-      expect(auditEvents).toHaveLength(1);
-      expect(auditEvents[0].context).toMatchObject({ impersonatedBy: IMP });
+      // ADR 0023 D14: requested, INVITE_ISSUED, delivery — every one names
+      // the operator.
+      expect(auditEvents).toHaveLength(3);
+      for (const e of auditEvents) {
+        expect(e.context).toMatchObject({ impersonatedBy: IMP });
+      }
     });
 
     it('invite resend', async () => {

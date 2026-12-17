@@ -15,6 +15,7 @@ import { IsNull, Repository } from 'typeorm';
 import { JwtPayload } from '../../common/types';
 import { Session } from '../entities/session.entity';
 import { TenantContext } from '../../core/tenancy/tenant-context';
+import { PlatformRole } from '../enums/platform-role.enum';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -72,12 +73,25 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     await this.assertSessionLive(payload.sid);
 
+    // An impersonation session never holds platform_admin, whatever the token
+    // says. Every role decision downstream — PolicyGuard, @Roles, the
+    // in-handler checks in TenantProvisioningController.getStats and
+    // ConfigPackController.forTenant, and so every runAsGod call site behind
+    // them — reads `req.user.roles`, so stripping it here covers all of them
+    // at once. `issueImpersonationToken` already refuses to mint for a
+    // platform_admin; this is the second wall, and the one that holds if a
+    // token is ever minted another way. Writes are refused separately by
+    // ImpersonationReadOnlyGuard.
+    const roles = payload.imp
+      ? (payload.roles ?? []).filter((r) => r !== PlatformRole.PLATFORM_ADMIN)
+      : payload.roles;
+
     // Payload is attached to request.user
     return {
       id: payload.sub,
       email: payload.email,
       tenantId: payload.tenantId,
-      roles: payload.roles,
+      roles,
       // The session this token was issued against. Lets `GET /auth/sessions`
       // mark which row is the caller's current device, and is why the session
       // is created before the token is signed. Absent on tokens issued before

@@ -1,27 +1,41 @@
-# Drives the scheduled jobs that the serverless runtime cannot run itself.
+# MANUAL BREAK-GLASS DISPATCH ONLY. This workflow does NOT run on a schedule.
 #
-# `@nestjs/schedule`'s @Cron decorators never fire on Vercel and the queue
-# processor's polling loop is disabled under VERCEL, so the jobs are exposed as
-# HTTP endpoints instead (src/jobs/jobs.controller.ts). Vercel's Hobby plan
-# allows two cron jobs firing once a day, which cannot serve a queue that wants
-# draining every minute — those two slots are spent on the daily scope, and this
-# workflow covers the frequent work.
+# Exactly ONE scheduler may drive /api/v1/jobs/tick for a given environment.
+# That scheduler is the two Render cron services declared in render.yaml
+# (meru-core-tick-fast every minute, meru-core-tick-daily at 02:00 UTC). They
+# reach the API over Render's private network and keep the secret inside Render.
+# They do not run on the free plan (crons have no free plan), so until the paid
+# plan is on nothing calls /jobs/tick at all. That is a known gap, not a reason
+# to keep a second driver alive. Decision and reasoning:
+# docs/runbooks/render-deploy.md, section "Scheduler: one driver".
 #
-# GitHub Actions is free with unlimited minutes on public repositories, which is
-# the only reason this is a sensible place to put it. If meru-core ever goes
-# private, this starts consuming the 2,000 min/month allowance at ~1 minute per
-# run (8,640 runs/month) and must move to an external scheduler or Vercel Pro.
+# History, so nobody re-enables the old behaviour by reflex:
+#   - This file used to run every 5 minutes against https://meru-core.vercel.app.
+#     That host was the serverless deployment, where @nestjs/schedule never fires.
+#     It has not been the live API since the move to Render (2026-11-17). Its
+#     last scheduled run was 2026-11-16 (failed), and GitHub then set the workflow
+#     to `disabled_inactivity`.
+#   - /jobs/tick is cadence-aware and idempotent, so two drivers do not corrupt
+#     data, but they double the load, hide which one is actually working, and make
+#     "is the scheduler running" unanswerable. One driver, always.
 #
-# `/jobs/tick` is cadence-aware and idempotent, so a missed or duplicated run is
-# harmless — each job only executes once its own interval has elapsed.
+# What this is still good for: running ONE tick by hand against a named host
+# (for example the first tick after a long outage, or while the Render crons are
+# suspended during an incident). It needs, in this repository's Settings ->
+# Secrets and variables -> Actions:
+#   variable  JOBS_TICK_BASE_URL   e.g. https://<service>.onrender.com   (no path, no trailing slash)
+#   secret    CRON_SECRET          the CRON_SECRET of THAT SAME environment
+# There is deliberately NO default host: an unset variable fails the run rather
+# than quietly calling some other environment.
+#
+# GitHub currently shows this workflow as `disabled_inactivity`. Enable it in the
+# Actions tab (or `gh workflow enable "Scheduled jobs"`) before dispatching.
+# Re-adding a `schedule:` trigger is a decision: do it only if the Render crons
+# are removed from render.yaml in the same change, and record it in render-deploy.md.
 name: Scheduled jobs
 
 on:
-  schedule:
-    # Every 5 minutes — GitHub's finest supported granularity. Runs are
-    # best-effort and can be delayed under platform load, which the cadence
-    # table absorbs.
-    - cron: '*/5 * * * *'
+  # No `schedule:` block on purpose. See the header.
   workflow_dispatch:
     inputs:
       scope:
@@ -31,7 +45,7 @@ on:
         type: choice
         options: [fast, daily, all]
 
-# Never let a slow run overlap the next tick.
+# Never let two manual runs overlap.
 concurrency:
   group: scheduled-jobs
   cancel-in-progress: false
@@ -41,29 +55,43 @@ permissions:
 
 jobs:
   tick:
-    name: Dispatch due jobs
+    name: Dispatch due jobs (manual)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Run due jobs
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          BASE_URL: ${{ vars.JOBS_TICK_BASE_URL }}
           SCOPE: ${{ inputs.scope || 'fast' }}
         run: |
           set -euo pipefail
 
+          if [ -z "${BASE_URL:-}" ]; then
+            echo "::error::Repository variable JOBS_TICK_BASE_URL is not set. There is deliberately no default host."
+            exit 1
+          fi
           if [ -z "${CRON_SECRET:-}" ]; then
-            echo "::error::CRON_SECRET is not set. Add it under Settings → Secrets and variables → Actions."
+            echo "::error::CRON_SECRET is not set. Add it under Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
-          url="https://meru-core.vercel.app/api/v1/jobs/tick?scope=${SCOPE}"
-          echo "POST-equivalent GET $url"
+          BASE_URL="${BASE_URL%/}"
 
-          # --max-time guards against a hung lambda holding the runner.
-          # Body and status are captured separately so a failure prints the
-          # API's error envelope rather than an opaque exit code.
-          status=$(curl -sS -o response.json -w '%{http_code}' --max-time 120 \
+          # The old serverless host must never be driven from here again: it is
+          # a second production backend on the same database (see render-deploy.md).
+          case "$BASE_URL" in
+            *vercel.app*) echo "::error::Refusing to tick a vercel.app host. Point JOBS_TICK_BASE_URL at the Render API."; exit 1 ;;
+          esac
+
+          url="${BASE_URL}/api/v1/jobs/tick?scope=${SCOPE}"
+          echo "GET $url"
+
+          # The first call after a free-plan sleep takes about a minute before any
+          # job runs, so the timeout must exceed that. Body and status are captured
+          # separately so a failure prints the API's error envelope, not an opaque
+          # exit code.
+          status=$(curl -sS -o response.json -w '%{http_code}' --max-time 150 \
             -H "Authorization: Bearer ${CRON_SECRET}" "$url" || echo "000")
 
           echo "HTTP $status"
@@ -75,7 +103,7 @@ jobs:
             exit 1
           fi
 
-          # A 200 whose payload reports per-job failures is still a failure —
+          # A 200 whose payload reports per-job failures is still a failure -
           # /tick deliberately keeps going after one job throws so the rest run.
           failed=$(node -e "
             const r = require('./response.json');
@@ -84,7 +112,7 @@ jobs:
           ")
 
           if [ "$failed" != "0" ]; then
-            echo "::error::$failed job(s) failed — see the response above"
+            echo "::error::$failed job(s) failed - see the response above"
             exit 1
           fi
 

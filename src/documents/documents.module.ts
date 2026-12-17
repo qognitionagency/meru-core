@@ -36,6 +36,7 @@ import { Payment } from '../billing/entities/payment.entity';
 import { Tenant } from '../iam/entities/tenant.entity';
 import { RuleEvaluatorModule } from '../rules/rule-evaluator.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { BillingModule } from '../billing/billing.module';
 
 @Module({
   imports: [
@@ -89,6 +90,11 @@ import { NotificationsModule } from '../notifications/notifications.module';
     // NotificationsModule imports neither DocumentsModule nor anything that
     // does, so there is no cycle to forwardRef around.
     NotificationsModule,
+    // DocumentGenerationService (Owen's F-A): `PaymentsService.clientIdsForRead`
+    // and `PaymentGateService.bindingFor`, so a generated invoice finds a
+    // record's client the way the ledger and the payment gate do. BillingModule
+    // imports nothing from DOC, so this closes no cycle.
+    BillingModule,
   ],
   controllers: [DocumentsController],
   providers: [

@@ -108,6 +108,12 @@ describe('DocumentGenerationService', () => {
       tenantRepo as any,
       documents as any,
       access as any,
+
+      // F-A: client resolution and the pack's client binding. This spec is
+      // not about which rows are chosen (document-generation-payments.spec.ts
+      // is); the payments repo stub answers regardless.
+      { clientIdsForRead: async (_t: string, id: string) => [id] } as any,
+      { bindingFor: async () => null } as any,
     );
     return { service, packs, documents, entityRepo };
   };

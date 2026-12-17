@@ -1,14 +1,18 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, IsNull, Repository } from 'typeorm';
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
 import { VerticalPackService } from '../tenant/services/vertical-pack.service';
 import { UniversalEntity } from '../crm/entities/universal-entity.entity';
-import { Payment } from '../billing/entities/payment.entity';
+import { Payment, PaymentDirection } from '../billing/entities/payment.entity';
+import { PaymentsService } from '../billing/payments.service';
+import { PaymentGateService } from '../billing/payment-gate.service';
+import { EntityType } from '../crm/entities/universal-entity.entity';
 import { Tenant } from '../iam/entities/tenant.entity';
 import { DocumentsService } from './documents.service';
 import { DocumentAccessService } from './document-access.service';
 import type { Actor } from '../common/access';
+import { MeruErrorCode } from '../common/types';
 
 /** One block of a pack-authored document. Mirrors DocumentBlockSchema. */
 export interface DocumentBlock {
@@ -102,6 +106,13 @@ export class DocumentGenerationService {
     private readonly tenantRepo: Repository<Tenant>,
     private readonly documents: DocumentsService,
     private readonly access: DocumentAccessService,
+    // Owen's F-A: the record's client is resolved the way the ledger
+    // resolves it (`clientIdsForRead`), and where a record keeps its client
+    // comes from the pack (`PaymentGateService.bindingFor`, ADR 0030) — one
+    // source each, so the invoice and the ledger cannot disagree. Appended
+    // last so existing positional spec arguments keep their meaning.
+    private readonly payments: PaymentsService,
+    private readonly paymentGate: PaymentGateService,
   ) {}
 
   /** Every template the tenant's pack declares. */
@@ -155,7 +166,24 @@ export class DocumentGenerationService {
       );
     }
 
-    const context = await this.buildContext(tenantId, actor, entityId);
+    const { context, currencies } = await this.buildContext(
+      tenantId,
+      actor,
+      entityId,
+      vertical,
+    );
+
+    // A total over two currencies is not a number anyone can pay. Refused only
+    // when this template actually prints `paymentsTotal` — a letter that lists
+    // nothing is unaffected — and refused rather than rendered, because a
+    // wrong figure on an invoice looks exactly like a right one.
+    if (currencies.length > 1 && JSON.stringify(template).includes('paymentsTotal')) {
+      throw new BadRequestException(
+        `Cannot generate '${template.label}': this record's charges are in ` +
+          `${currencies.join(' and ')}, and the template prints a single ` +
+          'total. Totals are never added across currencies.',
+      );
+    }
 
     // Empty counts as missing, not just absent. `substitute` already reports an
     // empty string as unresolved, and in a rendered document a blank and a
@@ -268,7 +296,8 @@ export class DocumentGenerationService {
     tenantId: string,
     actor: Actor,
     entityId?: string,
-  ): Promise<Record<string, unknown>> {
+    vertical: string | null = null,
+  ): Promise<{ context: Record<string, unknown>; currencies: string[] }> {
     // Same predicate `DocumentChecklistService.forEntity` and
     // `DocumentsService.upload/.create` apply, checked before the entity is
     // ever loaded. `tenant`/`god` scope is unrestricted; `own` scope must own
@@ -288,33 +317,46 @@ export class DocumentGenerationService {
       throw new NotFoundException('Entity not found');
     }
 
-    const payments = entityId
-      ? await this.paymentRepo.find({
-          where: [
-            { tenantId, entityId },
-            { tenantId, clientId: entityId },
-          ],
-          order: { createdAt: 'ASC' },
-        })
+    // Who the document is ABOUT. A person record is its own client. A record
+    // whose type the pack binds (`workflows[].clientAttribute`; on the AU
+    // visa matter, `matter.clientId`) names its client there: a matter
+    // carries no name of its own, so printing its name columns produced
+    // "client.fullName is not available" on every cost agreement and tax
+    // invoice generated from a matter (simulation finding 4). Same binding
+    // and same reader the payment gate uses; core names no attribute.
+    //
+    // Tenant scope: the client id is read from the stored record, which
+    // `assertOwnsEntity` above already cleared this caller to reach, never
+    // from the request; it is loaded by `{ id, tenantId }` under RLS. Only
+    // its identity columns are used, the same disclosure `chargesFor` makes
+    // when it lists that client's unattached charges on the matter's invoice.
+    const subject = entity ? await this.linkedClientOf(tenantId, vertical, entity) : null;
+
+    const payments = entity
+      ? await this.chargesFor(tenantId, vertical, entity)
       : [];
+    const currencies = Array.from(new Set(payments.map((p) => p.currency))).sort();
 
     const now = new Date();
 
-    return {
+    const context = {
       today: now.toISOString().slice(0, 10),
       now: now.toISOString(),
       tenant: {
         name: tenant?.name ?? '',
         slug: tenant?.slug ?? '',
       },
-      client: entity
+      // `id`, `type`, `status` and `attributes` stay the RECORD's: the
+      // shipped templates print `client.id` as the matter reference and read
+      // `client.attributes.matter.*`. Only the identity is the client's.
+      client: entity && subject
         ? {
             id: entity.id,
-            firstName: entity.firstName ?? '',
-            lastName: entity.lastName ?? '',
-            fullName: [entity.firstName, entity.lastName].filter(Boolean).join(' '),
-            email: entity.email ?? '',
-            phoneNumber: entity.phoneNumber ?? '',
+            firstName: subject.firstName ?? '',
+            lastName: subject.lastName ?? '',
+            fullName: [subject.firstName, subject.lastName].filter(Boolean).join(' '),
+            email: subject.email ?? '',
+            phoneNumber: subject.phoneNumber ?? '',
             type: entity.type,
             status: entity.status ?? '',
             attributes: entity.verticalAttributes ?? {},
@@ -336,13 +378,126 @@ export class DocumentGenerationService {
       // engagement is free (CLAUDE.md §5.2 — an empty population is not zero).
       // A template that must not go out without a total declares it in
       // `requires`, and this is what makes that check fire.
-      paymentsTotal: payments.length
-        ? formatMinor(
-            payments.reduce((sum, p) => sum + Number(p.amountMinor ?? 0), 0),
-            payments[0]?.currency ?? '',
-          )
-        : '',
+      //
+      // Inbound only (every row `chargesFor` returns), and only when there is
+      // exactly one currency: more than one leaves it empty here, and
+      // `generate` refuses any template that prints it (§5.4b — the two
+      // directions, and two currencies, are never summed).
+      paymentsTotal:
+        payments.length && currencies.length === 1
+          ? formatMinor(
+              payments.reduce((sum, p) => sum + Number(p.amountMinor ?? 0), 0),
+              currencies[0],
+            )
+          : '',
     };
+
+    return { context, currencies };
+  }
+
+  /**
+   * The record whose name, email and phone a document about `entity` prints.
+   *
+   * - a person, or a type the pack does not bind a client for (every GRC
+   *   type): the record itself, exactly as before;
+   * - a bound type: the record named at its `clientAttribute`. None named is
+   *   a 400 `client_not_linked`; a name that resolves to no record in this
+   *   tenant is a 400 `client_not_found`. Never a blank name on a document a
+   *   client may sign (CLAUDE.md §5.2).
+   */
+  private async linkedClientOf(
+    tenantId: string,
+    vertical: string | null,
+    entity: UniversalEntity,
+  ): Promise<Pick<UniversalEntity, 'firstName' | 'lastName' | 'email' | 'phoneNumber'>> {
+    if (entity.type === EntityType.PERSON) return entity;
+    const binding = await this.paymentGate.bindingFor(vertical, entity.type);
+    if (!binding?.clientAttribute) return entity;
+
+    const refuse = (reason: 'client_not_linked' | 'client_not_found', message: string) =>
+      new BadRequestException({
+        code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+        message,
+        details: { reason, clientAttribute: binding.clientAttribute },
+      });
+
+    const ref = PaymentGateService.readAttribute(
+      entity.verticalAttributes,
+      binding.clientAttribute,
+    );
+    if (typeof ref !== 'string' || ref.trim() === '') {
+      throw refuse(
+        'client_not_linked',
+        'This record has no client linked, so a document naming the client ' +
+          'cannot be produced. Link a client to it first.',
+      );
+    }
+
+    // Tenant scope: `{ id, tenantId }`, under RLS; see `buildContext`.
+    const client = await this.entityRepo.findOne({ where: { id: ref, tenantId } });
+    if (!client) {
+      throw refuse(
+        'client_not_found',
+        'The client linked to this record could not be found, so a document ' +
+          'naming the client cannot be produced. Re-link the client.',
+      );
+    }
+    return client;
+  }
+
+  /**
+   * The charges a document about `entity` carries: what the client owes the
+   * firm, never what the firm itself paid out (§5.4b). A document goes to the
+   * client, and a `client`-role caller reaches this route for their own
+   * record; the ledger shows such a caller inbound rows only, and so does this.
+   *
+   * - **A person record** is the client: every inbound charge stored under
+   *   any id `clientIdsForRead` resolves the person to (the person id for
+   *   legacy rows, the invited `users.id` for everything since), plus any
+   *   charge attached to the record itself.
+   * - **Any other record** (a matter): its own inbound charges, plus the
+   *   client's charges attached to NO record — the rule the payment gate
+   *   uses (ADR 0030 D2). A charge on another of the client's matters is that
+   *   matter's. The client is read from the pack-declared `clientAttribute`;
+   *   with none declared (every pack until ADR 0030's schema change lands),
+   *   only the record's own charges are listed.
+   *
+   * Tenant scope: `tenantId` in every branch of the `where`, `clientIdsForRead`
+   * filters on it explicitly, and all of it runs under RLS. The client id is
+   * read from the stored record, which `assertOwnsEntity` already cleared the
+   * caller to reach — never from the request.
+   */
+  private async chargesFor(
+    tenantId: string,
+    vertical: string | null,
+    entity: UniversalEntity,
+  ): Promise<Payment[]> {
+    const inbound = { tenantId, direction: PaymentDirection.INBOUND };
+    const where: Array<Record<string, unknown>> = [
+      { ...inbound, entityId: entity.id },
+    ];
+
+    if (entity.type === EntityType.PERSON) {
+      const ids = await this.payments.clientIdsForRead(tenantId, entity.id);
+      where.push({ ...inbound, clientId: In(ids) });
+    } else {
+      const binding = await this.paymentGate.bindingFor(vertical, entity.type);
+      const ref = binding?.clientAttribute
+        ? PaymentGateService.readAttribute(
+            entity.verticalAttributes,
+            binding.clientAttribute,
+          )
+        : undefined;
+      if (typeof ref === 'string' && ref.trim() !== '') {
+        const ids = await this.payments.clientIdsForRead(tenantId, ref);
+        where.push({ ...inbound, entityId: IsNull(), clientId: In(ids) });
+      }
+    }
+
+    return this.paymentRepo.find({
+      where: where as never,
+      order: { createdAt: 'ASC' },
+    });
   }
 
   // ── Layout ────────────────────────────────────────────────────────────────

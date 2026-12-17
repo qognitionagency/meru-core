@@ -66,6 +66,68 @@ not declared in `render.yaml`. **Reported 2026-12-17: `APP_URL` is unset on `mer
 `[UNVERIFIED: I did not read Render's environment values]`, so dev sends no invite or reset mail and returns
 `inviteUrl: null`. See `docs/runbooks/first-customer-readiness.md` row 41.
 
+### Tax invoice printing and invitation pins (ADR 0035 D4a, ADR 0037 D1), 2026-12-18 (uncommitted)
+
+**Release note (Owen's gate). Read before shipping.**
+- **Every unpinned, CA, UK or NZ immigration firm now gets 409 `MER-RES-0007` on `tax_invoice`**
+  (`details.reason: "no_registration_declared"`). Before this they produced a "Tax invoice" with no registration
+  on it. They stay refused until their country pack declares a registration scheme and prints it (ADR 0035 D4a;
+  needs counsel per country, `[NEEDS DATA]`).
+- **Migration `1757900000000-AddSignupInvitePins` must be applied before this code.** The invite entity now
+  reads `allowedCountry` and `firmName`, so minting (`POST /tenants/invitations`) and the preview fail on a database
+  without them (signup reads its row raw and would only miss the pins). It
+  adds two nullable columns to `tenant_signup_invites`; `down()` drops both (unused invites then lose those pins).
+  Reported being applied on dev 2026-12-18 `[UNVERIFIED: not read by me]`; production not touched.
+- **New setting `REGISTRATION_DOCUMENTS`** (`allowed` | `refused`), read per environment on every generation.
+  **Unset means `allowed`**, the current behaviour, so no environment changes until it is set. `refused`, or any
+  value not recognised, refuses every document template that requires a firm registration
+  (`tenant.profile.registration.*`) with `MER-RES-0007` reason `registration_documents_off` ("not switched on for
+  this environment"). Keyed on that declaration, not on a template name. It is the operator's switch for ADR
+  0035 Q11 (may AU firms issue the invoice with legal name and ABN but no GST line before counsel answers). Not in
+  `render.yaml`; set it by hand where wanted.
+- **Pack versions:** `immigration` 2.17.0, `au-immigration` 2.16.0, `ca-`, `uk-`, `nz-immigration` 2.11.0. GRC
+  packs unchanged at 2.1.0 (their resolved content is byte-identical before and after, measured).
+
+**Changed**
+- AU `tax_invoice` prints `{{tenant.profile.legalName}}  ·  ABN {{tenant.profile.registration.AU-ABN}}  ·  Tax
+  invoice` in its header (every page) and requires the legal name. No GST line or amount. A complete,
+  GST-registered AU firm now gets the document (checked by reading the PDF text in a spec).
+- The base `tax_invoice` requires `gstRegistered: true`. Generation refuses a template that asks that without
+  requiring and printing a registration (`no_registration_declared`), and the pack load now fails a template that
+  requires a registration and prints it nowhere. Only `header`, `footer` and `blocks` count as printed; a
+  registration only in `fileName` or `label` does not.
+- **Pack merge:** an overlay array no longer collapses base elements that share an identity. An empty overlay
+  array returns the base unchanged; an overlay element naming an identity the base holds twice fails the pack
+  load ("ambiguous identity"). No shipped pack resolves differently because of this.
+- **Invitations:** `POST /tenants/invitations` accepts `allowedCountry` (needs `allowedVertical`; must name an
+  active country pack of it, else 400 `MER-VAL-0006`) and `firmName`. Signup refuses a body `country` or `name`
+  that disagrees with a pin (`MER-TENANT-0009`), takes the pin when the body omits it, and pins the country in
+  the same transaction. `CreateTenantDto.name` is now optional, required only when the invite pins no name.
+- **Plan and slug pins now work the same way (Owen, frontend gate).** Before, signup compared `allowedPlan` and
+  `allowedSlug` exactly against the body and defaulted a missing plan to `free`, so an invite pinning either could
+  be redeemed only if the form happened to send the same value (the ImmiStack form sends no plan and derives the
+  slug from the name). Now an omitted `plan` or `slug` takes the pin, a disagreeing one is refused
+  (`MER-TENANT-0009`), and with no pin the defaults are as before (plan `free`; slug required, 400
+  `MER-VAL-0002` naming `slug` if absent). `CreateTenantDto.slug` is therefore optional. **A pinned slug taken
+  since minting** answers 409 `MER-RES-0002` with `details: {field: "slug", setByInvitation: true}` ("ask whoever
+  invited you for a new invitation"); an unpinned taken slug keeps its 400. A slug taken between the check and the
+  insert (unique violation) gets the same 409, not a 500. **Every refused redemption rolls back, so the invite is
+  not spent and stays usable**; an invite whose pinned slug is taken can therefore never succeed and the issuer
+  must mint a new one (there is no revoke route; it expires after 7 days).
+  **Open, for Kyle and Mira:** the preview returns neither the slug nor the plan (ADR 0037), so the form cannot
+  tell whether either is pinned. Omitting `plan` is always safe. Omitting `slug` fails when nothing is pinned
+  (400), and sending a derived slug fails when one is pinned (`MER-TENANT-0009`). One of the two needs a ruling,
+  for example a `slugSet: boolean` in the preview.
+- **New public route `POST /tenants/invitations/preview`**, body `{ "token": "..." }`. Answers 200
+  `{vertical, country, countries: [{country, name}], firmName}` (`countries` entries carry `vertical` too when
+  nothing is pinned) and nothing else; 404 `MER-TENANT-0009` for any unknown, used, expired or malformed token;
+  10 requests per IP per 15 minutes, then 429 `MER-RATE-0001` (measured on a local boot: the 11th request).
+  Read-only; it never uses the invite.
+
+**Known open**
+- The partner-country check on minting (ADR 0028 B2, 403 `MER-TENANT-0017`) is not built: there is no partner
+  tier yet.
+
 ### Firm setup wizard, backend slice 1 (ADR 0035), 2026-12-18 (uncommitted; Owen: SHIP to staging after the boot proof)
 
 **Not committed, not deployed.** Migration `1757800000000-AddFirmSetup` (M6) has run only on a throwaway local
@@ -108,11 +170,13 @@ pushed there, and `staging` auto-deploys.
   the placeholder grammar and would have been printed as literal braces. `-` is now allowed in a path.
 
 **Known open**
-- **The AU tax invoice cannot be produced at all.** Its template requires the ABN but its blocks (inherited
+- *(Superseded 2026-12-18 by "Tax invoice printing and invitation pins" above: AU 2.16.0 prints the ABN.)*
+  **The AU tax invoice cannot be produced at all.** Its template requires the ABN but its blocks (inherited
   from the base pack) never print it, so generation refuses it with `MER-RES-0007` for every AU firm until
   Kyle rules how a registration is printed. Deliberate: the alternative was a document titled "Tax invoice"
   with no ABN on it.
-- **The base, CA, UK and NZ immigration packs are unchanged and still produce a "Tax invoice"** with no
+- *(Superseded 2026-12-18: these are now refused with `no_registration_declared`.)* **The base, CA, UK and NZ
+  immigration packs are unchanged and still produce a "Tax invoice"** with no
   registration and no GST answer required (`verticals/immigration.json` `tax_invoice` requires only
   `client.fullName` and `paymentsTotal`; the three overlays declare no `tax_invoice`). Reported, not changed.
 - Template `blocks` merge by `type`, so an overlay cannot add one block without collapsing the base's blocks of

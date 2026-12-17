@@ -2079,7 +2079,7 @@ branch is not a change the portals can see (`/api-json` is the check).
       `GET /tenant/onboarding` and `BrandingService`. A firm completed by the
       old wizard reads `completed: true, completedAt: null` (no date was ever
       recorded; M6 stores `completedViaLegacyFlag` rather than inventing one).
-    - **The AU `tax_invoice` is refused for every firm** (`MER-RES-0007`): it
+    - *(Superseded by item 22.)* **The AU `tax_invoice` is refused for every firm** (`MER-RES-0007`): it
       requires the ABN and prints it nowhere. Waits on Kyle's ruling on how a
       registration is printed. Base, CA, UK and NZ still produce a "Tax
       invoice" with no registration required; reported, not changed.
@@ -2092,3 +2092,25 @@ branch is not a change the portals can see (`/api-json` is the check).
     - Not built: banking and import routes (tables exist), hosting
       acknowledgement (`HOSTING_ACKNOWLEDGEMENT_REQUIRED_FOR_COMPLETION = false`
       until Kyle's hosting step lands), every screen.
+
+22. **2026-12-18 — tax invoice printing (ADR 0035 D4a) and invitation pins
+    (ADR 0037 D1).** *Uncommitted, not deployed.* Detail and release note:
+    `CHANGELOG.md`, "Tax invoice printing and invitation pins".
+    - **Apply migration `1757900000000-AddSignupInvitePins` before the code**
+      (two nullable invite columns; `down()` drops them). Minting and the
+      preview fail without them.
+    - **Unpinned, CA, UK and NZ firms now get `MER-RES-0007`
+      (`no_registration_declared`) on `tax_invoice`.** AU firms with a complete
+      profile and GST registered get the invoice with legal name and ABN in the
+      header, no GST line.
+    - **Setting `REGISTRATION_DOCUMENTS`** (`allowed` | `refused`, unset =
+      `allowed`): `refused` turns off every template that requires a firm
+      registration, per environment (`src/documents/template-printing.ts`).
+      The operator's switch for ADR 0035 Q11. Not in `render.yaml`.
+    - Packs: immigration 2.17.0, AU 2.16.0, CA/UK/NZ 2.11.0; GRC unchanged.
+    - New public route `POST /tenants/invitations/preview` (token in the body;
+      four-key answer; one 404 for any dead token; 10 per IP per 15 minutes).
+      **Tenancy:** none by design; a `runAsSystem` lookup of one pre-tenant row
+      by SHA-256 digest, plus `config_packs` (platform data).
+    - Pack merge no longer collapses base elements sharing an identity; an
+      ambiguous overlay element fails the load.

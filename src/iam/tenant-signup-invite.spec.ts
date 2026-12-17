@@ -91,6 +91,8 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
       create: jest.fn((_entity: unknown, data: unknown) => ({ ...(data as object) })),
       save: jest.fn(async (_entity: unknown) => _entity),
       createQueryBuilder: jest.fn(() => qb),
+      // ADR 0037: no country packs in this harness, so no country is chosen.
+      find: jest.fn(async () => []),
     };
 
     const queryRunner = {

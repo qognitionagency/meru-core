@@ -1,7 +1,12 @@
 import { Injectable, Logger, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, Not } from 'typeorm';
+import { Tenant, TenantStatus } from '../iam/entities/tenant.entity';
+import {
+  CountryPackState,
+  countryPackStates,
+} from '../tenant/services/country-pack';
 import { TenantContext } from '../core/tenancy/tenant-context';
 import { AI_PROVIDER_ADAPTERS } from '../integrations/services/connectors.service';
 
@@ -492,6 +497,44 @@ export class CapabilitiesService implements OnModuleInit {
     }));
 
     return [...core, ...regulators];
+  }
+
+  /**
+   * ADR 0037 D2: how many live firms are in each country pack state. `missing`
+   * is the number of firms `COUNTRY_PACK_ENFORCEMENT=on` would refuse writes
+   * for. `null` when it cannot be read, never zeros. Kept out of `report()`
+   * so the public `/health` summary counts do not move.
+   *
+   * Tenant scope: a cross-tenant aggregate under `runAsSystem` (counts only,
+   * no tenant data leaves), the same as `watchlistCount`; the route serving
+   * it is platform_admin only.
+   */
+  async countryPackCounts(): Promise<Record<CountryPackState['state'], number> | null> {
+    if (!this.dataSource) return null;
+    try {
+      return await TenantContext.runAsSystem(
+        'capabilities: count firms by country pack state',
+        async () => {
+          const manager = this.dataSource!.manager;
+          const tenants = await manager.find(Tenant, {
+            where: { status: Not(TenantStatus.DELETED) },
+            select: ['id', 'vertical', 'settings'],
+          });
+          const counts = { pinned: 0, none: 0, missing: 0 };
+          for (const s of (await countryPackStates(manager, tenants)).values()) {
+            counts[s.state]++;
+          }
+          return counts;
+        },
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Could not count firms by country pack state: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return null;
+    }
   }
 
   /**

@@ -69,6 +69,33 @@ export class PlatformController {
     );
   }
 
+  @Get('country-packs/preview')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.PLATFORM_ADMIN)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Firms with no country pack: what enforcement would refuse (God View, read-only)',
+    description:
+      'ADR 0037 D2. Lists every live firm whose country pack state is ' +
+      '`missing` (no pin and no operator decision, in a vertical that has ' +
+      'country packs): the firms whose record writes COUNTRY_PACK_ENFORCEMENT=on ' +
+      'would refuse with 409 MER-TENANT-0016. Each carries the countries it ' +
+      'could be pinned to. Also returns how many firms are in each state and ' +
+      'whether enforcement is on. Writes nothing.',
+  })
+  @ApiResponse({ status: 200, description: 'Preview computed' })
+  @ApiResponse({ status: 403, description: 'Requires platform_admin' })
+  async countryPackPreview(@Request() req: AuthenticatedRequest) {
+    // Under the operator's own tenant, like `stats`: it reads every firm, so
+    // there is no single target tenant for the audit row.
+    return this.tenancyService.runAsGod(
+      req.user.id,
+      req.user.tenantId,
+      'Country pack preview: firms with no country pack (God View)',
+      () => this.tenantProvisioningService.countryPackPreview(),
+    );
+  }
+
   @Post('config-packs/reload')
   @HttpCode(HttpStatus.OK)
   @UseGuards(AuthGuard('jwt'), PolicyGuard)

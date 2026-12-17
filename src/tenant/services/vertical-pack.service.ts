@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigPack } from '../entities/config-pack.entity';
 import { TenantConfigPin } from '../../iam/entities/tenant-config-pin.entity';
+import { Tenant } from '../../iam/entities/tenant.entity';
 import { TenantContext } from '../../core/tenancy/tenant-context';
 import { stageBindingOf } from './pack-stage-binding';
 
@@ -142,6 +143,25 @@ export class VerticalPackService {
       .addOrderBy('p.version', 'DESC')
       .addOrderBy('p.code', 'ASC')
       .getOne();
+  }
+
+  /**
+   * ADR 0037: is this firm on the base pack by the operator's recorded
+   * decision (`settings.countryPack.state === "none"`)? Such a firm is a
+   * declared state, not a missing country pack.
+   *
+   * Tenant scope: reads the `tenants` row by `{ id: tenantId }` on the
+   * caller's own binding (FORCE RLS admits only the bound tenant's row).
+   */
+  async noCountryPackByDecision(tenantId: string): Promise<boolean> {
+    const tenant = await this.pinRepo.manager.findOne(Tenant, {
+      where: { id: tenantId },
+      select: ['id', 'settings'],
+    });
+    return (
+      (tenant?.settings as { countryPack?: { state?: unknown } } | null)
+        ?.countryPack?.state === 'none'
+    );
   }
 
   /**

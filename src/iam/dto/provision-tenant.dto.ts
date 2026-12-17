@@ -2,6 +2,7 @@ import {
   IsArray,
   IsEmail,
   IsEnum,
+  IsIn,
   IsOptional,
   IsString,
   Matches,
@@ -10,6 +11,7 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { TenantPlan, TenantStatus, VerticalType } from '../entities/tenant.entity';
+import { COUNTRY_DOC } from './create-tenant.dto';
 
 // TenantStatus re-referenced so suspend/resume route docs and this DTO share
 // the entity enums — see create-tenant.dto.ts for why these stay classes.
@@ -77,4 +79,29 @@ export class ProvisionTenantDto {
   @IsArray()
   @IsString({ each: true })
   connectors?: string[];
+
+  @ApiPropertyOptional({ example: 'AU', description: COUNTRY_DOC })
+  @IsOptional()
+  @Matches(/^[A-Z]{2}$/, { message: 'country must be two upper-case letters, e.g. AU' })
+  country?: string;
+
+  @ApiPropertyOptional({
+    enum: ['none'],
+    description:
+      'Operator-only exception (ADR 0037): put the firm on the vertical base pack ' +
+      'by decision, with no country pack. Requires countryPackReason; not with ' +
+      'country. Recorded on settings.countryPack and as a CRITICAL audit row.',
+  })
+  @IsOptional()
+  @IsIn(['none'])
+  countryPack?: 'none';
+
+  @ApiPropertyOptional({
+    description: 'Why this firm has no country pack (10 to 500 characters). Only with countryPack "none".',
+  })
+  @IsOptional()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(500)
+  countryPackReason?: string;
 }

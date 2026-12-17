@@ -132,6 +132,9 @@ export class HealthController {
     return {
       capabilities: await this.capabilities.report(),
       summary: await this.capabilities.summary(),
+      // ADR 0037 D2: firms by country pack state; `missing` is what
+      // COUNTRY_PACK_ENFORCEMENT=on would refuse. null = could not be read.
+      countryPacks: await this.capabilities.countryPackCounts(),
     };
   }
 }

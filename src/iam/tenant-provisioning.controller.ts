@@ -154,8 +154,21 @@ export class TenantProvisioningController {
       'requested connectors in sandbox, and emails the admin a single-use ' +
       'invite link. Cross-tenant write → runAsGod + CRITICAL audit entry.',
   })
-  @ApiResponse({ status: 201, description: 'Tenant provisioned, invite sent' })
-  @ApiResponse({ status: 400, description: 'Slug taken or invalid input' })
+  @ApiResponse({
+    status: 201,
+    description:
+      'Tenant provisioned, invite sent. `countryPack` reports the firm\'s ' +
+      'country pack as created (ADR 0037): {state: pinned|none|missing, code, ' +
+      'country, pinnedVersion, servedVersion, reason?}.',
+  })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Slug taken or invalid input; or (ADR 0037) a country with no pack for ' +
+      'the vertical (MER-VAL-0006, details.allowed), no country while ' +
+      'COUNTRY_PACK_ENFORCEMENT=on (MER-VAL-0002), or a modules country entry ' +
+      'that disagrees with country (MER-VAL-0005).',
+  })
   async provision(
     @Request() req: AuthenticatedRequest,
     @Body() dto: ProvisionTenantDto,
@@ -183,6 +196,9 @@ export class TenantProvisioningController {
             // `tenant-provisioning.service.ts`).
             req.user.roles,
           ),
+          // ADR 0037: the pin's `pinnedBy`, and the "no country pack"
+          // decision's `decidedBy`, come from the token, never the body.
+          req.user.id,
         ),
     );
   }
@@ -565,11 +581,15 @@ export class TenantProvisioningController {
     // connection, so asking for someone else's tenant returned ZEROS rather
     // than an error — silently wrong counts in the God UI, which is worse
     // than a failure because nobody investigates a number that renders.
+    const roles = req.user.roles ?? [];
+    // ADR 0037 D2: the firm's country pack state, for the operator only.
+    const includeCountryPack = roles.includes(PlatformRole.PLATFORM_ADMIN);
     if (id === req.user.tenantId) {
-      return this.tenantProvisioningService.getTenantStats(id);
+      return this.tenantProvisioningService.getTenantStats(id, {
+        includeCountryPack,
+      });
     }
 
-    const roles = req.user.roles ?? [];
     if (!roles.includes(PlatformRole.PLATFORM_ADMIN)) {
       throw new ForbiddenException(
         "Reading another tenant's statistics requires platform_admin",
@@ -583,7 +603,10 @@ export class TenantProvisioningController {
       req.user.id,
       id,
       `Read statistics for tenant ${id} (God View)`,
-      () => this.tenantProvisioningService.getTenantStats(id),
+      () =>
+        this.tenantProvisioningService.getTenantStats(id, {
+          includeCountryPack,
+        }),
     );
   }
 }

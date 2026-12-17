@@ -23,6 +23,9 @@ describe('TenantProvisioningService.updateEntitlementsAsOperator', () => {
   // concern.
   const dataSource = {
     getRepository: () => ({ find: jest.fn().mockResolvedValue([]) }),
+    // ADR 0037: the country rule reads the tenant's pin and the vertical's
+    // packs. None here, so the firm is unpinned and the old behaviour holds.
+    manager: { find: jest.fn().mockResolvedValue([]) },
   };
 
   const make = () =>

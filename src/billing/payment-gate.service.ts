@@ -699,6 +699,9 @@ export class PaymentGateService {
     try {
       const bindingPacks = await this.packs.bindingPacksFor(vertical, entityType);
       if (!bindingPacks.length) return;
+      // ADR 0037 D2: the operator's "no country pack" is a decision, not a
+      // missing pin; only "missing" is signalled.
+      if (await this.packs.noCountryPackByDecision(tenantId)) return;
       this.logger.error(
         `Payment gate not armed for tenant ${tenantId}: its pack ` +
           `'${resolvedPack ?? 'none'}' binds no stage for '${entityType}', but ` +

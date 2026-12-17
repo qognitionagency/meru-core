@@ -8,7 +8,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource, QueryRunner, Not } from 'typeorm';
+import { Repository, DataSource, QueryRunner, Not, EntityManager } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import {
   Tenant,
@@ -19,6 +19,20 @@ import {
 import { User, UserStatus } from './entities/user.entity';
 import { TenantSetting } from '../tenant/entities/tenant-setting.entity';
 import { TenantSignupInvite } from './entities/tenant-signup-invite.entity';
+import { TenantConfigPin } from './entities/tenant-config-pin.entity';
+import { ConfigPack } from '../tenant/entities/config-pack.entity';
+import {
+  CountryPackDecision,
+  CountryPackState,
+  NO_COUNTRY_PACKS_REASON,
+  activeOverlays,
+  countryPackEnforcementOn,
+  countryPackStates,
+  packForCountry,
+  stateOfPinned,
+  withDerivedCountry,
+} from '../tenant/services/country-pack';
+import { SYSTEM_ACTOR } from '../common/access';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { TenantContext } from '../core/tenancy/tenant-context';
 import { CreateTenantDto } from './dto/create-tenant.dto';
@@ -45,6 +59,23 @@ export interface TenantWorkspaceResponse {
   user: Partial<User>;
   workspaceUrl: string;
   welcomeEmailSent: boolean;
+  /** ADR 0037: the firm's country pack as created. */
+  countryPack: CountryPackState;
+}
+
+/** What provisioning was asked for, about a firm's country (ADR 0037 D1). */
+interface CountryPackRequest {
+  country?: string;
+  /** `POST /tenants` only: the operator's "no country pack" decision. */
+  countryPack?: 'none';
+  countryPackReason?: string;
+}
+
+/** What provisioning decided; written inside the tenant's own transaction. */
+interface CountryPackChoice {
+  pack: ConfigPack | null;
+  decision: CountryPackDecision | null;
+  state: CountryPackState;
 }
 
 /**
@@ -342,6 +373,17 @@ export class TenantProvisioningService {
         throw new BadRequestException(`Slug ${effectiveSlug} is already taken`);
       }
 
+      // 1b. The country pack (ADR 0037 D1), validated inside this transaction
+      // before any insert. Signup cannot choose "no country pack"; that is an
+      // operator decision (`POST /tenants`) and the DTO does not carry it.
+      const countryChoice = await this.chooseCountryPack(
+        queryRunner.manager,
+        effectiveVertical,
+        { country: dto.country },
+        null,
+        false,
+      );
+
       // 2. Create tenant (workspace)
       const tenant = queryRunner.manager.create(Tenant, {
         id: randomUUID(),
@@ -350,7 +392,19 @@ export class TenantProvisioningService {
         vertical: effectiveVertical,
         status: TenantStatus.TRIAL,
         plan: effectivePlan,
-        settings: this.getDefaultSettings(effectivePlan),
+        // A pinned firm gets its derived `country:XX` (ADR 0037). The list
+        // carries no GRC code, so `ModuleEntitlementGuard` treats it exactly
+        // as it treated "no list" before: ungated, logged. Unpinned: no list,
+        // as before, and entitlements fall back to the plan.
+        settings: countryChoice.pack
+          ? {
+              ...this.getDefaultSettings(effectivePlan),
+              modules: withDerivedCountry(
+                PLAN_MODULES[effectivePlan] ?? CORE_MODULES,
+                countryChoice.state.country,
+              ),
+            }
+          : this.getDefaultSettings(effectivePlan),
         metadata: {
           source: 'signup',
           signupInviteId: invite.id,
@@ -421,6 +475,11 @@ export class TenantProvisioningService {
 
       await queryRunner.manager.save(defaultSettings);
 
+      // 5. The pin, in this transaction: if it fails, the tenant, the owner
+      // and the redeemed invite all roll back with it. No session exists at
+      // signup, so `pinnedBy` is null; the audit row below names the issuer.
+      await this.writePin(queryRunner.manager, tenant.id, countryChoice.pack, null);
+
       // (Removed: `SELECT app.set_tenant_context($1)` — that function was never
       // created by any migration, so this call threw and rolled the signup
       // transaction back. Tenant binding is handled by applyRlsToDataSource.)
@@ -481,6 +540,7 @@ export class TenantProvisioningService {
         user: this.sanitizeUser(user),
         workspaceUrl: `${tenant.slug}.meru.com`,
         welcomeEmailSent: delivered,
+        countryPack: countryChoice.state,
       };
     } catch (error) {
       await queryRunner.rollbackTransaction();
@@ -669,6 +729,9 @@ export class TenantProvisioningService {
       adminLastName?: string;
       modules?: string[];
       connectors?: string[];
+      country?: string;
+      countryPack?: 'none';
+      countryPackReason?: string;
     },
     inviteUser: (
       tenantId: string,
@@ -678,6 +741,8 @@ export class TenantProvisioningService {
       inviteUrl?: string | null;
       inviteUrlError?: string;
     }>,
+    /** The operator provisioning the firm: recorded as `pinnedBy` (ADR 0037). */
+    actorId?: string,
   ): Promise<{
     tenant: Pick<Tenant, 'id' | 'slug' | 'name' | 'vertical' | 'plan' | 'status'>;
     inviteSent: boolean;
@@ -693,9 +758,11 @@ export class TenantProvisioningService {
     /** Why `inviteUrl` is null: `APP_URL` is not configured on this API. */
     inviteUrlError?: string;
     connectorsEnabled: string[];
+    /** ADR 0037: the firm's country pack as created. */
+    countryPack: CountryPackState;
   }> {
     const plan = dto.plan ?? TenantPlan.FREE;
-    const modules = Array.from(
+    const requestedModules = Array.from(
       new Set([
         ...(PLAN_MODULES[plan] ?? CORE_MODULES),
         ...(GRC_PLAN_MODULES[dto.vertical]?.[plan] ?? []),
@@ -703,46 +770,88 @@ export class TenantProvisioningService {
       ]),
     );
 
-    const tenant = await TenantContext.runAsSystem(
+    // One transaction for the tenant, its country pin and its connectors
+    // (ADR 0037 D1). It had none: a connector insert failing after the tenant
+    // insert left a tenant behind. Everything below either commits together
+    // or not at all, and the admin is invited only after the commit.
+    //
+    // Tenant scope: runs under `runAsSystem` (no tenant exists yet to bind),
+    // and every write names the new tenant's id explicitly. The controller
+    // wraps the whole call in `runAsGod`, which has already written the
+    // CRITICAL row for this provisioning.
+    const { tenant, countryChoice } = await TenantContext.runAsSystem(
       `admin-provision tenant ${dto.slug}`,
       async () => {
-        const existing = await this.tenantRepo.findOne({
-          where: { slug: dto.slug },
-        });
-        if (existing) {
-          throw new BadRequestException(`Slug ${dto.slug} is already taken`);
-        }
+        const queryRunner = this.dataSource.createQueryRunner();
+        await queryRunner.connect();
+        await queryRunner.startTransaction();
+        try {
+          const manager = queryRunner.manager;
+          const existing = await manager.findOne(Tenant, {
+            where: { slug: dto.slug },
+          });
+          if (existing) {
+            throw new BadRequestException(`Slug ${dto.slug} is already taken`);
+          }
 
-        const created = this.tenantRepo.create({
-          id: randomUUID(),
-          name: dto.name,
-          slug: dto.slug,
-          vertical: dto.vertical,
-          status: TenantStatus.TRIAL,
-          plan,
-          settings: { ...this.getDefaultSettings(plan), modules },
-          metadata: { source: 'admin-provisioned' },
-          trialEndsAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
-          createdAt: new Date(),
-        });
-        await this.tenantRepo.save(created);
-
-        if (dto.connectors?.length) {
-          const connectorRepo = this.dataSource.getRepository(TenantConnector);
-          await connectorRepo.save(
-            dto.connectors.map((adapterCode) =>
-              connectorRepo.create({
-                tenantId: created.id,
-                adapterCode,
-                enabled: true,
-                mode: ConnectorMode.SANDBOX,
-              }),
-            ),
+          const choice = await this.chooseCountryPack(
+            manager,
+            dto.vertical,
+            dto,
+            actorId ?? null,
+            true,
           );
+          const modules = choice.pack
+            ? this.derivedModulesForNewTenant(requestedModules, choice.state.country)
+            : requestedModules;
+
+          const created = manager.create(Tenant, {
+            id: randomUUID(),
+            name: dto.name,
+            slug: dto.slug,
+            vertical: dto.vertical,
+            status: TenantStatus.TRIAL,
+            plan,
+            settings: {
+              ...this.getDefaultSettings(plan),
+              modules,
+              ...(choice.decision ? { countryPack: choice.decision } : {}),
+            },
+            metadata: { source: 'admin-provisioned' },
+            trialEndsAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+            createdAt: new Date(),
+          });
+          await manager.save(created);
+
+          await this.writePin(manager, created.id, choice.pack, actorId ?? null);
+
+          if (dto.connectors?.length) {
+            await manager.save(
+              dto.connectors.map((adapterCode) =>
+                manager.create(TenantConnector, {
+                  tenantId: created.id,
+                  adapterCode,
+                  enabled: true,
+                  mode: ConnectorMode.SANDBOX,
+                }),
+              ),
+            );
+          }
+
+          await queryRunner.commitTransaction();
+          return { tenant: created, countryChoice: choice };
+        } catch (error) {
+          await queryRunner.rollbackTransaction();
+          throw error;
+        } finally {
+          await queryRunner.release();
         }
-        return created;
       },
     );
+
+    if (countryChoice.decision) {
+      await this.auditNoCountryPack(tenant.id, countryChoice.decision);
+    }
 
     // Outside the system block on purpose: inviteUser manages its own scoped
     // bypasses and sends the Resend mail.
@@ -766,7 +875,173 @@ export class TenantProvisioningService {
       inviteUrl: invite.inviteUrl,
       ...(invite.inviteUrlError ? { inviteUrlError: invite.inviteUrlError } : {}),
       connectorsEnabled: dto.connectors ?? [],
+      countryPack: countryChoice.state,
     };
+  }
+
+  /**
+   * ADR 0037 D1: decide a new firm's country pack, inside the caller's
+   * transaction and before any insert.
+   *
+   * - `country` given: the one active overlay of the vertical for it, or a
+   *   400 naming the countries that exist (a vertical with no overlays has
+   *   none, so any country is refused there).
+   * - `countryPack: "none"` (operator only, `allowNone`): the base pack by
+   *   decision, with a 10 to 500 character reason. Not with a country.
+   * - Neither, in a vertical with overlays: refused while
+   *   `COUNTRY_PACK_ENFORCEMENT=on`; otherwise created unpinned ("missing")
+   *   with a warning, so callers that do not send a country yet keep working.
+   * - Neither, in a vertical with no overlays: the base pack, state "none".
+   *
+   * Tenant scope: reads `config_packs` only (platform rows, not tenant data).
+   */
+  private async chooseCountryPack(
+    manager: EntityManager,
+    vertical: string,
+    input: CountryPackRequest,
+    actorId: string | null,
+    allowNone: boolean,
+  ): Promise<CountryPackChoice> {
+    const empty = { code: null, country: null, pinnedVersion: null, servedVersion: null };
+
+    if (input.countryPack !== undefined) {
+      if (!allowNone || input.countryPack !== 'none') {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_INVALID_ENUM_VALUE,
+          message: 'countryPack may only be "none", and only on POST /tenants.',
+          details: { field: 'countryPack' },
+        });
+      }
+      if (input.country) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_CONSTRAINT,
+          message: 'Send either country or countryPack "none", not both.',
+          details: { field: 'countryPack' },
+        });
+      }
+      const reason = (input.countryPackReason ?? '').trim();
+      if (reason.length < 10 || reason.length > 500) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+          message: 'countryPackReason (10 to 500 characters) is required with countryPack "none".',
+          details: { field: 'countryPackReason' },
+        });
+      }
+      const decision: CountryPackDecision = {
+        state: 'none',
+        reason,
+        decidedBy: actorId ?? SYSTEM_ACTOR.id,
+        decidedAt: new Date().toISOString(),
+      };
+      return { pack: null, decision, state: { state: 'none', ...empty, reason } };
+    }
+    if (input.countryPackReason !== undefined) {
+      throw new BadRequestException({
+        code: MeruErrorCode.VALIDATION_CONSTRAINT,
+        message: 'countryPackReason is only accepted with countryPack "none".',
+        details: { field: 'countryPackReason' },
+      });
+    }
+
+    if (input.country) {
+      const pack = await packForCountry(manager, vertical, input.country);
+      return { pack, decision: null, state: stateOfPinned(pack, pack.version) };
+    }
+
+    const overlays = await activeOverlays(manager, vertical);
+    if (!overlays.length) {
+      return {
+        pack: null,
+        decision: null,
+        state: { state: 'none', ...empty, reason: NO_COUNTRY_PACKS_REASON },
+      };
+    }
+    const allowed = Array.from(
+      new Set(overlays.map((p) => (p.schema as { country?: string }).country!)),
+    ).sort();
+    if (countryPackEnforcementOn()) {
+      throw new BadRequestException({
+        code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+        message: `country is required for this vertical. Available: ${allowed.join(', ')}.`,
+        details: { field: 'country', allowed },
+      });
+    }
+    this.logger.warn(
+      `Tenant created with no country pack in vertical ${vertical} ` +
+        `(available: ${allowed.join(', ')}). Its state is "missing" (ADR 0037).`,
+    );
+    return { pack: null, decision: null, state: { state: 'missing', ...empty } };
+  }
+
+  /**
+   * `country:XX` is derived from the pin (ADR 0037). A request may repeat the
+   * derived entry; any other country entry is a 400, not a silent drop.
+   */
+  private derivedModulesForNewTenant(modules: string[], country: string | null): string[] {
+    const derived = country ? `country:${country}` : null;
+    const other = modules.filter((m) => m.startsWith('country:') && m !== derived);
+    if (other.length) {
+      throw new BadRequestException({
+        code: MeruErrorCode.VALIDATION_CONSTRAINT,
+        message:
+          `The country is set by the country pack, not by modules. ` +
+          `Remove ${other.join(', ')} or change country.`,
+        details: { field: 'modules', refused: other },
+      });
+    }
+    return withDerivedCountry(modules, country);
+  }
+
+  /**
+   * The pin row, written on the caller's manager so it joins the tenant's
+   * transaction. `pinnedVersion` is the label of the version pinned today
+   * (ADR 0037 D4: a label, not a lock). Tenant scope: names `tenantId`.
+   */
+  private async writePin(
+    manager: EntityManager,
+    tenantId: string,
+    pack: ConfigPack | null,
+    pinnedBy: string | null,
+  ): Promise<void> {
+    if (!pack) return;
+    await manager.save(
+      manager.create(TenantConfigPin, {
+        tenantId,
+        configPackId: pack.id,
+        pinnedVersion: pack.version,
+        pinnedBy: pinnedBy as string,
+        overrides: {},
+      }),
+    );
+  }
+
+  /**
+   * The operator's "no country pack" decision, as a CRITICAL row filed under
+   * the new tenant. Written after the commit (the tenant must exist first);
+   * the decision itself is also on `settings.countryPack`, committed with the
+   * tenant, so a failure here is logged and does not unwind the firm.
+   */
+  private async auditNoCountryPack(
+    tenantId: string,
+    decision: CountryPackDecision,
+  ): Promise<void> {
+    try {
+      await this.auditService.logEvent({
+        tenantId,
+        userId: decision.decidedBy,
+        action: AuditAction.CREATE,
+        entityType: 'tenant',
+        entityId: tenantId,
+        description: `Firm created with no country pack, by operator decision: ${decision.reason}`,
+        severity: AuditSeverity.CRITICAL,
+        context: { event: 'tenant.country_pack_none', reason: decision.reason },
+      });
+    } catch (error) {
+      this.logger.error(
+        `Failed to audit the "no country pack" decision for tenant ${tenantId}: ` +
+          `${(error as Error).message}`,
+      );
+    }
   }
 
   /**
@@ -953,12 +1228,73 @@ export class TenantProvisioningService {
     }
 
     // Set, so a caller repeating a module cannot inflate the stored list.
-    const next = Array.from(new Set([...CORE_MODULES, ...modules]));
+    // Country entries follow the pin (ADR 0037), not the request.
+    const next = await this.withCountryFromPin(
+      tenant,
+      Array.from(new Set([...CORE_MODULES, ...modules])),
+    );
 
     tenant.settings = { ...(tenant.settings ?? {}), modules: next } as never;
     await this.tenantRepo.save(tenant);
 
     return this.getEntitlements(tenantId);
+  }
+
+  /**
+   * ADR 0037: a firm's country is its pin, and `country:XX` is derived from
+   * it. A pinned firm's request may repeat its derived entry or omit it (the
+   * stored list always carries exactly that entry); naming any other country
+   * is a 400. An unpinned firm keeps the old behaviour while
+   * `COUNTRY_PACK_ENFORCEMENT` is off, because ImmiStack's onboarding still
+   * saves its countries this way; once it is on, any change is refused.
+   *
+   * Tenant scope: the pin read names `tenantId`. On the self-service route it
+   * runs on the caller's own RLS binding; on the operator route, inside the
+   * caller's `runAsGod`.
+   */
+  private async withCountryFromPin(
+    tenant: Tenant,
+    modules: string[],
+  ): Promise<string[]> {
+    const state = (await countryPackStates(this.dataSource.manager, [tenant])).get(
+      tenant.id,
+    )!;
+    const isCountry = (m: string) => m.startsWith('country:');
+    const refuse = (entries: string[]) =>
+      new BadRequestException({
+        code: MeruErrorCode.VALIDATION_CONSTRAINT,
+        message:
+          'country is set by the country pack, not by entitlements. ' +
+          `Refused: ${entries.join(', ')}.`,
+        details: { field: 'modules', refused: entries, countryPack: state },
+      });
+
+    if (state.state === 'pinned') {
+      const derived = `country:${state.country}`;
+      const other = modules.filter((m) => isCountry(m) && m !== derived);
+      if (other.length) throw refuse(other);
+      return withDerivedCountry(modules, state.country);
+    }
+
+    const stored = (
+      (tenant.settings as { modules?: string[] } | null)?.modules ?? []
+    ).filter(isCountry);
+    const requested = modules.filter(isCountry);
+    const changed =
+      requested.some((m) => !stored.includes(m)) ||
+      stored.some((m) => !requested.includes(m));
+    if (changed && countryPackEnforcementOn()) {
+      throw refuse(
+        [...requested.filter((m) => !stored.includes(m)), ...stored.filter((m) => !requested.includes(m))],
+      );
+    }
+    if (changed) {
+      this.logger.warn(
+        `Tenant ${tenant.id} (${state.state}) changed its country entries through ` +
+          `entitlements; accepted while COUNTRY_PACK_ENFORCEMENT is off (ADR 0037).`,
+      );
+    }
+    return modules;
   }
 
   /**
@@ -1027,8 +1363,12 @@ export class TenantProvisioningService {
     );
 
     // Set, so a caller repeating a module cannot inflate the stored list —
-    // same reasoning as updateOwnEntitlements.
-    const next = Array.from(new Set([...CORE_MODULES, ...modules]));
+    // same reasoning as updateOwnEntitlements. Country entries follow the
+    // pin (ADR 0037), not the request; an operator cannot change them here.
+    const next = await this.withCountryFromPin(
+      tenant,
+      Array.from(new Set([...CORE_MODULES, ...modules])),
+    );
 
     tenant.settings = { ...(tenant.settings ?? {}), modules: next } as never;
     await this.tenantRepo.save(tenant);
@@ -1099,6 +1439,8 @@ export class TenantProvisioningService {
       userCount: number;
       createdAt: Date;
       trialEndsAt: Date | null;
+      /** ADR 0037 D2. */
+      countryPack: CountryPackState;
     }>
   > {
     const tenants = await this.tenantRepo.find({
@@ -1120,6 +1462,10 @@ export class TenantProvisioningService {
 
     const countByTenant = new Map(counts.map((c) => [c.tenantId, c.count]));
 
+    // ADR 0037 D2. Tenant scope: the caller's `runAsGod` (this is the God View
+    // list); the pin read names every listed tenant id.
+    const states = await countryPackStates(this.dataSource.manager, tenants);
+
     return tenants.map((t) => ({
       id: t.id,
       slug: t.slug,
@@ -1130,10 +1476,86 @@ export class TenantProvisioningService {
       userCount: countByTenant.get(t.id) ?? 0,
       createdAt: t.createdAt,
       trialEndsAt: t.trialEndsAt ?? null,
+      countryPack: states.get(t.id)!,
     }));
   }
 
-  async getTenantStats(tenantId: string): Promise<any> {
+  /**
+   * ADR 0037 D2, the read-only preview: every live firm whose country pack is
+   * `missing`, i.e. the firms `COUNTRY_PACK_ENFORCEMENT=on` would refuse
+   * writes for, with the countries each could be pinned to; and the count of
+   * firms in each state. Reads only.
+   *
+   * Tenant scope: cross-tenant by design; the caller wraps it in `runAsGod`
+   * (platform_admin, CRITICAL audit row first). Every pin read names the
+   * listed tenant ids.
+   */
+  async countryPackPreview(): Promise<{
+    enforcement: 'on' | 'off';
+    missing: Array<{
+      id: string;
+      slug: string;
+      name: string;
+      vertical: VerticalType;
+      status: TenantStatus;
+      availableCountries: string[];
+    }>;
+    counts: Record<CountryPackState['state'], number>;
+  }> {
+    const tenants = await this.tenantRepo.find({
+      where: { status: Not(TenantStatus.DELETED) },
+      order: { createdAt: 'DESC' },
+    });
+    const states = await countryPackStates(this.dataSource.manager, tenants);
+    const counts = { pinned: 0, none: 0, missing: 0 };
+    for (const s of states.values()) counts[s.state]++;
+
+    const countriesByVertical = new Map<string, string[]>();
+    const missing: Array<{
+      id: string;
+      slug: string;
+      name: string;
+      vertical: VerticalType;
+      status: TenantStatus;
+      availableCountries: string[];
+    }> = [];
+    for (const t of tenants) {
+      if (states.get(t.id)?.state !== 'missing') continue;
+      if (!countriesByVertical.has(t.vertical)) {
+        const overlays = await activeOverlays(this.dataSource.manager, t.vertical);
+        countriesByVertical.set(
+          t.vertical,
+          Array.from(
+            new Set(overlays.map((p) => (p.schema as { country?: string }).country!)),
+          ).sort(),
+        );
+      }
+      missing.push({
+        id: t.id,
+        slug: t.slug,
+        name: t.name,
+        vertical: t.vertical,
+        status: t.status,
+        availableCountries: countriesByVertical.get(t.vertical)!,
+      });
+    }
+    return {
+      enforcement: countryPackEnforcementOn() ? 'on' : 'off',
+      missing,
+      counts,
+    };
+  }
+
+  /**
+   * `includeCountryPack` (ADR 0037 D2) is set by the controller for a
+   * platform_admin caller only. Tenant scope: the caller's own binding, or
+   * the controller's `runAsGod` for another tenant; every query names
+   * `tenantId`.
+   */
+  async getTenantStats(
+    tenantId: string,
+    opts: { includeCountryPack?: boolean } = {},
+  ): Promise<any> {
     const queryRunner = this.dataSource.createQueryRunner();
 
     try {
@@ -1159,12 +1581,23 @@ export class TenantProvisioningService {
         ),
       ]);
 
-      return {
+      const stats: Record<string, unknown> = {
         users: userCount,
         entities: parseInt(entityCount[0].count),
         documents: parseInt(documentCount[0].count),
         storageUsed: await this.calculateStorageUsage(tenantId, queryRunner),
       };
+      if (opts.includeCountryPack) {
+        const tenant = await queryRunner.manager.findOne(Tenant, {
+          where: { id: tenantId },
+        });
+        if (tenant) {
+          stats.countryPack = (
+            await countryPackStates(queryRunner.manager, [tenant])
+          ).get(tenantId);
+        }
+      }
+      return stats;
     } finally {
       await queryRunner.release();
     }

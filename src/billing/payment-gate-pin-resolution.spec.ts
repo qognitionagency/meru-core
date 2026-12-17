@@ -75,12 +75,25 @@ function packTable() {
   return repo;
 }
 
-function pinTable(packs: any, opts: { throws?: boolean } = {}) {
+function pinTable(packs: any) {
   const pins: any[] = [];
-  return {
+  const table: any = {
+    // ADR 0037: `pinToTenant` writes in one transaction on this repo's manager.
+    manager: {
+      transaction: async (cb: any) =>
+        cb({
+          getRepository: () => table,
+          // The tenant row lock (SELECT ... FOR UPDATE); no tenant row here.
+          createQueryBuilder: () => {
+            const qb: any = { setLock: () => qb, where: () => qb, getOne: async () => null };
+            return qb;
+          },
+          save: async (_e: any, x: any) => x,
+        }),
+    },
     pins,
     find: jest.fn(async ({ where }: any) => {
-      if (opts.throws) throw new Error('relation "tenant_config_pins" is unreadable');
+      if (table.throwing) throw new Error('relation "tenant_config_pins" is unreadable');
       return pins
         .filter((p) => p.tenantId === where.tenantId)
         .map((p) => ({ ...p, configPack: [...packs.rows.values()].find((r: any) => r.id === p.configPackId) }));
@@ -90,12 +103,13 @@ function pinTable(packs: any, opts: { throws?: boolean } = {}) {
     create: (x: any) => ({ ...x }),
     save: async (x: any) => (pins.push({ pinnedAt: new Date(), ...x }), x),
   };
+  return table;
 }
 
-async function world(opts: { pin?: string; pinsThrow?: boolean; vertical?: string; type?: EntityType; matter?: any } = {}) {
+async function world(opts: { pin?: string; pinsThrow?: boolean; vertical?: string; type?: EntityType; matter?: any; decision?: 'none' } = {}) {
   const packs = packTable();
   await new ConfigPackLoaderService(packs).reload();
-  const pins = pinTable(packs, { throws: opts.pinsThrow });
+  const pins = pinTable(packs);
   const audit = { logEvent: jest.fn(async (r: any) => r) };
   if (opts.pin) {
     // The operator route POST /config-packs/pin/:tenantId, through its real service.
@@ -105,6 +119,13 @@ async function world(opts: { pin?: string; pinsThrow?: boolean; vertical?: strin
       pinnedVersion: pack.version,
     } as any);
   }
+  // Unreadable from here on: the pin above was written, the gate's read fails.
+  pins.throwing = !!opts.pinsThrow;
+  // The tenant row as the gate reads it (own binding): settings.countryPack.
+  pins.manager.findOne = async () => ({
+    id: T,
+    settings: opts.decision ? { countryPack: { state: opts.decision, reason: 'Demo firm, base pack' } } : {},
+  });
   const vps = new VerticalPackService(packs, pins as any);
 
   const row: any = {
@@ -227,6 +248,18 @@ describe('payment gate through real pin resolution (dev finding 2026-12-17)', ()
       ).toHaveLength(0);
     },
   );
+
+  // ADR 0037 D2: a firm on the base pack by the operator's recorded decision
+  // ("no country pack") is a declared state too; only "missing" is signalled.
+  it('an unpinned firm with the operator decision "none": not signalled', async () => {
+    const w = await world({ decision: 'none' });
+    await w.patch({ matter: { stage: 'portal_access' } });
+    expect(w.save).toHaveBeenCalledTimes(1);
+    expect(logError.mock.calls.filter((c) => String(c[0]).includes('not armed'))).toHaveLength(0);
+    expect(
+      w.audit.logEvent.mock.calls.filter((c) => (c[0] as any).context?.event === 'payment_gate.not_armed'),
+    ).toHaveLength(0);
+  });
 
   it('GRC (unpinned, shipped grc packs): no binding anywhere, so no signal and no payments read', async () => {
     const w = await world({ vertical: 'grc', type: 'obligation' as EntityType, matter: { stage: 'identified' } });

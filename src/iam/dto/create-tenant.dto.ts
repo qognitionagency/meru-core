@@ -14,6 +14,16 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 // database rejects — a 500 instead of a 400.
 import { TenantPlan, VerticalType } from '../entities/tenant.entity';
 
+/** Swagger text for `country`, shared by signup and `POST /tenants` (ADR 0037). */
+export const COUNTRY_DOC =
+  "ISO 3166-1 alpha-2 code, upper case, of the firm's country pack (ADR 0037). " +
+  'Must name an active country pack of the vertical; a 400 lists the ones that ' +
+  'exist (immigration today: AU, CA, GB, NZ; GB, not UK). The firm is pinned to ' +
+  'that pack in the same transaction as the tenant, and `country:XX` in its ' +
+  'modules is derived from the pin. Refused for a vertical with no country ' +
+  'packs. Optional while COUNTRY_PACK_ENFORCEMENT is off (the firm is created ' +
+  'unpinned, state "missing"); required once it is on.';
+
 /**
  * Body of `POST /tenants/signup`.
  *
@@ -89,4 +99,12 @@ export class CreateTenantDto {
   @MinLength(1)
   @MaxLength(255)
   token: string;
+
+  @ApiPropertyOptional({
+    example: 'AU',
+    description: COUNTRY_DOC,
+  })
+  @IsOptional()
+  @Matches(/^[A-Z]{2}$/, { message: 'country must be two upper-case letters, e.g. AU' })
+  country?: string;
 }

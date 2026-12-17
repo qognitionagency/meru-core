@@ -34,6 +34,7 @@ import { AuditModule } from '../audit/audit.module';
 import { UniversalEntity } from '../crm/entities/universal-entity.entity';
 import { Payment } from '../billing/entities/payment.entity';
 import { Tenant } from '../iam/entities/tenant.entity';
+import { TenantProfile } from '../tenant/entities/tenant-profile.entity';
 import { RuleEvaluatorModule } from '../rules/rule-evaluator.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { BillingModule } from '../billing/billing.module';
@@ -50,6 +51,8 @@ import { BillingModule } from '../billing/billing.module';
       UniversalEntity,
       Payment,
       Tenant,
+      // ADR 0035 D4: the firm profile a tax invoice requires (`tenant.profile.*`).
+      TenantProfile,
     ]),
     // Layer 4 reads (the document checklist) go through the shared resolver.
     VerticalPackModule,

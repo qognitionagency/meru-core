@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Repository } from 'typeorm';
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
@@ -9,6 +9,8 @@ import { PaymentsService } from '../billing/payments.service';
 import { PaymentGateService } from '../billing/payment-gate.service';
 import { EntityType } from '../crm/entities/universal-entity.entity';
 import { Tenant } from '../iam/entities/tenant.entity';
+import { TenantProfile } from '../tenant/entities/tenant-profile.entity';
+import { registrationSchemesFor } from '../tenant/services/tenant-profile.service';
 import { DocumentsService } from './documents.service';
 import { DocumentAccessService } from './document-access.service';
 import type { Actor } from '../common/access';
@@ -49,6 +51,8 @@ export interface DocumentTemplate {
   header?: string;
   footer?: string;
   requires?: string[];
+  /** ADR 0035 D4: paths that must be exactly `true`. See DocumentTemplateSchema. */
+  requiresTrue?: string[];
   blocks: DocumentBlock[];
 }
 
@@ -113,6 +117,10 @@ export class DocumentGenerationService {
     // last so existing positional spec arguments keep their meaning.
     private readonly payments: PaymentsService,
     private readonly paymentGate: PaymentGateService,
+    // ADR 0035 D4: the firm profile, read only for a template that prints or
+    // requires `tenant.profile.*`. Appended last for the same reason as above.
+    @InjectRepository(TenantProfile)
+    private readonly profileRepo?: Repository<TenantProfile>,
   ) {}
 
   /** Every template the tenant's pack declares. */
@@ -166,11 +174,28 @@ export class DocumentGenerationService {
       );
     }
 
+    // Owen 2026-12-18: a template that requires a firm registration must also
+    // print it. Requiring a number it never shows produces a document (a "Tax
+    // invoice", say) that claims a status it does not evidence. Checked before
+    // any data is read: this is the pack's fault, and the firm cannot fix it.
+    const notPrinted = unprintedRequirements(template);
+    if (notPrinted.length) {
+      throw new ConflictException({
+        code: MeruErrorCode.DOCUMENT_TEMPLATE_NOT_PRINTED,
+        message:
+          `Cannot generate '${template.label}': the template requires a registration ` +
+          'number that it does not print, so the document is not produced. ' +
+          'This is a fault in the template, not in the firm\'s details.',
+        details: { templateKey: template.key, notPrinted },
+      });
+    }
+
     const { context, currencies } = await this.buildContext(
       tenantId,
       actor,
       entityId,
       vertical,
+      JSON.stringify(template).includes('tenant.profile'),
     );
 
     // A total over two currencies is not a number anyone can pay. Refused only
@@ -188,10 +213,36 @@ export class DocumentGenerationService {
     // Empty counts as missing, not just absent. `substitute` already reports an
     // empty string as unresolved, and in a rendered document a blank and a
     // missing key are the same thing to whoever reads it.
-    const missing = (template.requires ?? []).filter((path) => {
+    const missingAll = (template.requires ?? []).filter((path) => {
       const value = resolvePath(context, path);
       return value === undefined || value === null || value === '';
     });
+    // ADR 0035 D4: `false`, `null` and absent are all "not true".
+    const notTrue = (template.requiresTrue ?? []).filter(
+      (path) => resolvePath(context, path) !== true,
+    );
+    // Facts about the firm (`tenant.profile.*`) are refused with their own code
+    // and neutral reasons (Owen 2026-12-18): the firm fixes them in setup, not
+    // on the record, and a raw path invites the wrong fix (ticking a box).
+    const firmMissing = missingAll.filter((p) => p.startsWith(PROFILE_PREFIX));
+    const missing = missingAll.filter((p) => !p.startsWith(PROFILE_PREFIX));
+    const firmNotTrue = notTrue.filter((p) => p.startsWith(PROFILE_PREFIX));
+    const otherNotTrue = notTrue.filter((p) => !p.startsWith(PROFILE_PREFIX));
+    if (firmMissing.length || firmNotTrue.length) {
+      throw new BadRequestException(
+        await this.firmFactsRefusal(template, vertical, context, firmMissing, firmNotTrue, missing, otherNotTrue),
+      );
+    }
+    if (otherNotTrue.length) {
+      throw new BadRequestException(
+        `Cannot generate '${template.label}': ${otherNotTrue.join(', ')} ` +
+          `${otherNotTrue.length === 1 ? 'is' : 'are'} not recorded as true` +
+          (missing.length
+            ? `, and ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not available`
+            : '') +
+          '. The template declares these as required, so the document is not produced.',
+      );
+    }
     if (missing.length) {
       throw new BadRequestException(
         `Cannot generate '${template.label}': ${missing.join(', ')} ` +
@@ -292,11 +343,80 @@ export class DocumentGenerationService {
    * `verticalAttributes` — so a visa subclass is addressable without core
    * knowing the word "subclass".
    */
+  /**
+   * The MER-VAL-0007 body. `details.facts[]` carries one entry per fact, by
+   * neutral `reason`:
+   * - `registration_not_saved` (`scheme`, `label` from the pack's
+   *   `firmSetup.registrationSchemes`, else the scheme code);
+   * - `gst_registration_not_answered` / `not_gst_registered` for
+   *   `tenant.profile.gstRegistered` (null or absent / false);
+   * - `firm_detail_not_saved` / `firm_fact_not_confirmed` (`field`) for any
+   *   other `tenant.profile.*` path.
+   * A firm that answered no is told the document cannot be issued by such a
+   * firm, and offered nothing to change: the answer is not a box to tick.
+   * Record-level gaps found at the same time ride along in `details` so one
+   * attempt names everything.
+   */
+  private async firmFactsRefusal(
+    template: DocumentTemplate,
+    vertical: string | null,
+    context: Record<string, unknown>,
+    firmMissing: string[],
+    firmNotTrue: string[],
+    recordMissing: string[],
+    recordNotTrue: string[],
+  ): Promise<{ code: MeruErrorCode; message: string; details: Record<string, unknown> }> {
+    const facts: Array<Record<string, string>> = [];
+    const sentences: string[] = [];
+    const regMissing = firmMissing.filter((p) => p.startsWith(REGISTRATION_PREFIX));
+    if (regMissing.length) {
+      const schemes = await registrationSchemesFor(this.packs, vertical).catch(() => []);
+      for (const path of regMissing) {
+        const scheme = path.slice(REGISTRATION_PREFIX.length);
+        const label = schemes.find((s) => s.scheme === scheme)?.label ?? scheme;
+        facts.push({ reason: 'registration_not_saved', scheme, label });
+        sentences.push(`The firm's ${label} is not saved.`);
+      }
+    }
+    for (const path of firmMissing.filter((p) => !p.startsWith(REGISTRATION_PREFIX))) {
+      const field = path.slice(PROFILE_PREFIX.length);
+      facts.push({ reason: 'firm_detail_not_saved', field });
+      sentences.push(`The firm's details do not include ${field}.`);
+    }
+    for (const path of firmNotTrue) {
+      const field = path.slice(PROFILE_PREFIX.length);
+      const value = resolvePath(context, path);
+      if (field === 'gstRegistered') {
+        if (value === false) {
+          facts.push({ reason: 'not_gst_registered' });
+          sentences.push(`A '${template.label}' cannot be issued by a firm that is not registered for GST.`);
+        } else {
+          facts.push({ reason: 'gst_registration_not_answered' });
+          sentences.push('The firm has not said whether it is registered for GST.');
+        }
+      } else {
+        facts.push({ reason: 'firm_fact_not_confirmed', field });
+        sentences.push(`The firm has not confirmed ${field}.`);
+      }
+    }
+    return {
+      code: MeruErrorCode.DOCUMENT_FIRM_FACTS_MISSING,
+      message: `Cannot generate '${template.label}'. ${sentences.join(' ')}`,
+      details: {
+        templateKey: template.key,
+        facts,
+        ...(recordMissing.length ? { recordFieldsMissing: recordMissing } : {}),
+        ...(recordNotTrue.length ? { recordFieldsNotTrue: recordNotTrue } : {}),
+      },
+    };
+  }
+
   private async buildContext(
     tenantId: string,
     actor: Actor,
     entityId?: string,
     vertical: string | null = null,
+    withProfile = false,
   ): Promise<{ context: Record<string, unknown>; currencies: string[] }> {
     // Same predicate `DocumentChecklistService.forEntity` and
     // `DocumentsService.upload/.create` apply, checked before the entity is
@@ -308,6 +428,14 @@ export class DocumentGenerationService {
     }
 
     const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
+
+    // ADR 0035 D4. Tenant scope: by the caller's tenant id (from the JWT,
+    // never the request), under RLS `tenant_isolation` on tenant_profiles.
+    // No row is an empty profile: every `requires`/`requiresTrue` on it fails.
+    const profile =
+      withProfile && this.profileRepo
+        ? await this.profileRepo.findOne({ where: { tenantId } })
+        : null;
 
     const entity = entityId
       ? await this.entityRepo.findOne({ where: { id: entityId, tenantId } })
@@ -345,6 +473,7 @@ export class DocumentGenerationService {
       tenant: {
         name: tenant?.name ?? '',
         slug: tenant?.slug ?? '',
+        profile: profileContext(profile),
       },
       // `id`, `recordNumber`, `type`, `status` and `attributes` stay the
       // RECORD's: the shipped templates print `client.recordNumber` as the
@@ -808,6 +937,15 @@ function drawHeader(
 }
 
 /**
+ * `{{ path }}`. `-` is allowed in a segment because registration schemes are
+ * keyed `AU-ABN`; without it `{{tenant.profile.registration.AU-ABN}}` matched
+ * nothing and was printed as literal braces (found 2026-12-18).
+ */
+function placeholderPattern(): RegExp {
+  return /\{\{\s*([\w.[\]-]+)\s*\}\}/g;
+}
+
+/**
  * Replace `{{path}}` with values from the context.
  *
  * An unresolved path becomes an empty string and is *reported* rather than left
@@ -820,7 +958,7 @@ export function substitute(
   context: Record<string, unknown>,
   unresolved: string[] = [],
 ): string {
-  return template.replace(/\{\{\s*([\w.[\]]+)\s*\}\}/g, (_match, path: string) => {
+  return template.replace(placeholderPattern(), (_match, path: string) => {
     const value = resolvePath(context, path);
     if (value === undefined || value === null || value === '') {
       unresolved.push(path);
@@ -831,6 +969,66 @@ export function substitute(
 }
 
 /** `a.b[0].c` against a plain object. Returns undefined for any missing hop. */
+const PROFILE_PREFIX = 'tenant.profile.';
+const REGISTRATION_PREFIX = 'tenant.profile.registration.';
+
+/**
+ * Registrations a template requires (`requires` or `requiresTrue`) but never
+ * prints as a `{{placeholder}}` anywhere else in the template (blocks, header,
+ * footer, file name). Owen 2026-12-18: such a template is refused, interim
+ * until Kyle rules how a registration is printed. Mechanical: the template is
+ * walked as JSON, so a placeholder in any rendered string counts.
+ */
+export function unprintedRequirements(template: DocumentTemplate): string[] {
+  const { requires, requiresTrue, ...printable } = template;
+  const printed = new Set<string>();
+  const walk = (v: unknown): void => {
+    if (typeof v === 'string') {
+      for (const m of v.matchAll(placeholderPattern())) printed.add(m[1]);
+    } else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+  };
+  walk(printable);
+  return [...new Set([...(requires ?? []), ...(requiresTrue ?? [])])].filter(
+    (p) => p.startsWith(REGISTRATION_PREFIX) && !printed.has(p),
+  );
+}
+
+/**
+ * `tenant.profile.*` for a template (ADR 0035 D4). Absent values stay absent
+ * (undefined), never '' or `false`, so `requires` and `requiresTrue` see them.
+ * `gstRegistered` is passed through as stored: `null` means not recorded.
+ */
+export function profileContext(
+  p: Partial<TenantProfile> | null | undefined,
+): Record<string, unknown> {
+  if (!p) return {};
+  const registration: Record<string, string> = {};
+  for (const r of Array.isArray(p.registrations) ? p.registrations : []) {
+    if (r && typeof r.scheme === 'string' && typeof r.value === 'string' && r.value) {
+      registration[r.scheme] = r.value;
+    }
+  }
+  const addr = p.address ?? null;
+  return {
+    legalName: p.legalName ?? undefined,
+    tradingName: p.tradingName ?? undefined,
+    contactEmail: p.contactEmail ?? undefined,
+    contactPhone: p.contactPhone ?? undefined,
+    website: p.website ?? undefined,
+    gstRegistered: p.gstRegistered,
+    registration,
+    address: addr
+      ? {
+          ...addr,
+          text: [...(addr.lines ?? []), addr.locality, addr.region, addr.postcode, addr.country]
+            .filter((x) => typeof x === 'string' && x.trim() !== '')
+            .join(', '),
+        }
+      : undefined,
+  };
+}
+
 export function resolvePath(source: unknown, path: string): unknown {
   const parts = path
     .replace(/\[(\d+)\]/g, '.$1')

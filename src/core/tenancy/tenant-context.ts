@@ -19,6 +19,13 @@ export interface TenantStore {
    * Reserved for platform bootstrap and explicitly audited operator access.
    */
   bypass?: { kind: 'system' | 'god'; reason: string; actorId?: string };
+  /**
+   * The operator behind an impersonated request, copied by
+   * `TenantBindingInterceptor` from the signed token claim (never request
+   * input). `AuditService.logEvent` stamps it on every row written during
+   * the request (Anton, staging review 2026-12-17).
+   */
+  impersonatedBy?: { operatorId: string; operatorTenantId: string };
 }
 
 const storage = new AsyncLocalStorage<TenantStore>();

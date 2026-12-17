@@ -28,6 +28,7 @@ import { paginated } from '../common/paginated';
 import { DateRangeQueryDto } from '../common/dto/date-range.dto';
 import { ExportLogsDto } from './dto/export-logs.dto';
 import { ComplianceStandard } from './entities/audit-log.entity';
+import { NotUnderGrant } from '../iam/guards/not-under-grant.guard';
 
 // The audit trail is IPs, user-agents and other users' record ids — none of
 // it is a `client`'s own record, even the entries about their own case,
@@ -141,6 +142,9 @@ export class AuditController {
     return result;
   }
 
+  // A bulk read: refused under a delegated session (also refused as a POST
+  // by ImpersonationReadOnlyGuard; marked so the rule is explicit).
+  @NotUnderGrant()
   @Post('logs/export')
   @ApiOperation({ summary: 'Export audit logs' })
   async exportLogs(

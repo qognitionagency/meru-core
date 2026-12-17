@@ -45,6 +45,13 @@ export class TenantBindingInterceptor implements NestInterceptor {
       }
     }
 
+    // The operator behind an impersonated request, for the audit log. From
+    // `req.user.impersonatedBy`, which JwtStrategy sets only from the signed
+    // `imp` claim. A copy, so nothing downstream can edit the request's.
+    const imp = request?.user?.impersonatedBy;
+    const store = TenantContext.get();
+    if (store && imp) store.impersonatedBy = { ...imp };
+
     return next.handle();
   }
 }

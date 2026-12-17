@@ -14,6 +14,7 @@ import {
 } from './entities/audit-log.entity';
 import { toCsv } from '../common/csv';
 import * as crypto from 'crypto';
+import { TenantContext } from '../core/tenancy/tenant-context';
 
 /**
  * The `pg_advisory_xact_lock(bigint)` key for a tenant's audit chain: the
@@ -186,7 +187,7 @@ export class AuditService {
         beforeState: dto.beforeState || null,
         afterState: dto.afterState || null,
         changes,
-        context: dto.context || {},
+        context: withImpersonation(dto.context),
         complianceStandard: dto.complianceStandard,
         complianceMetadata: dto.complianceMetadata || {},
         checksum,
@@ -772,4 +773,22 @@ function xmlEscape(value: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+/**
+ * Every row written during an impersonated request names the operator behind
+ * it (Anton, staging review 2026-12-17). Only the IAM rows used to; a CRM
+ * export or a record edit under impersonation was recorded as the account
+ * holder alone. Read from the request's ALS store, set from the signed token;
+ * a caller that already wrote `impersonatedBy` keeps its own value. Outside
+ * the checksum and the chain hash (neither covers `context`), so chain
+ * verification is unaffected.
+ */
+function withImpersonation(
+  context: Record<string, any> | undefined,
+): Record<string, any> {
+  const base = context || {};
+  const imp = TenantContext.get()?.impersonatedBy;
+  if (!imp || base.impersonatedBy !== undefined) return base;
+  return { ...base, impersonatedBy: { ...imp } };
 }

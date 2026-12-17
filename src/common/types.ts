@@ -70,6 +70,12 @@ export enum MeruErrorCode {
    * such session. `ImpersonationReadOnlyGuard`.
    */
   AUTH_READ_ONLY_SESSION = 'MER-AUTH-0017',
+  /**
+   * HTTP 403 — a bulk read (an export) attempted in a delegated session: an
+   * impersonation token, or (ADR 0028 D5) a partner grant session. The number
+   * ADR 0028 reserves for `@NotUnderGrant()`. `NotUnderGrantGuard`.
+   */
+  AUTH_BULK_READ_DELEGATED_SESSION = 'MER-AUTH-0019',
 
   // Tenant (MER-TENANT-xxxx)
   TENANT_NOT_FOUND = 'MER-TENANT-0001',

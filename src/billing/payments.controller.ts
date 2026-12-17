@@ -37,6 +37,7 @@ import {
 import { paginated } from '../common/paginated';
 import type { AuthenticatedRequest } from '../common/types';
 import { CountryPackGuard } from '../tenant/guards/country-pack.guard';
+import { NotUnderGrant } from '../iam/guards/not-under-grant.guard';
 
 /**
  * The firm's receivables — what its clients owe it.
@@ -116,6 +117,7 @@ export class PaymentsController {
     return paginated(items, total, page, limit);
   }
 
+  @NotUnderGrant()
   @Get('export')
   @ApiOperation({
     summary: "The caller's payment ledger as CSV",

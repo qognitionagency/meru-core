@@ -30,6 +30,7 @@ import {
   PackUiService,
   type Portal,
 } from '../tenant/services/pack-ui.service';
+import { NotUnderGrant } from '../iam/guards/not-under-grant.guard';
 
 const PORTALS: Portal[] = ['admin', 'staff', 'client', 'platform'];
 
@@ -287,6 +288,9 @@ export class AnalyticsController {
 
   // ==================== EXPORT ====================
 
+  // A bulk read: refused under a delegated session (also refused as a POST
+  // by ImpersonationReadOnlyGuard; marked so the rule is explicit).
+  @NotUnderGrant()
   @Post('reports/:id/export')
   @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({ summary: 'Export report to file' })

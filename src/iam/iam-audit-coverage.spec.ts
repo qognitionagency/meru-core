@@ -46,14 +46,25 @@ describe('IamService — IAM audit coverage', () => {
         return match ? { ...match } : null;
       }),
       create: jest.fn((x: any) => ({ id: `new-${users.length + 1}`, ...x })),
+      // As TypeORM does: a property that is undefined is not written.
       save: jest.fn(async (u: any) => {
         const idx = users.findIndex((x) => x.id === u.id);
+        const defined = Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined));
         if (idx === -1) users.push({ ...u });
-        else users[idx] = { ...u };
+        else users[idx] = { ...users[idx], ...defined };
         return u;
       }),
-      // The database clock read `resetPassword` stamps credentialSetAt with.
-      query: jest.fn(async () => [{ at: DB_NOW }]),
+      query: jest.fn(async (sql: string, p: any[] = []) => {
+        // updateUser's department write: a jsonb merge of that one key.
+        if (/user:department/.test(sql)) {
+          const row = users.find((u) => u.id === p[0] && u.tenantId === p[1]);
+          if (!row) return [[], 0];
+          row.attributes = { ...(row.attributes ?? {}), department: p[2] };
+          return [[], 1];
+        }
+        // The database clock read `resetPassword` stamps credentialSetAt with.
+        return [{ at: DB_NOW }];
+      }),
     };
 
     const tenantRepo = { findOne: jest.fn(async () => ({ id: T, name: 'Acme' })) };
@@ -145,6 +156,7 @@ describe('IamService — IAM audit coverage', () => {
       auditEvents,
       auditService,
       userRepo,
+      mailService,
     };
   }
 
@@ -258,7 +270,7 @@ describe('IamService — IAM audit coverage', () => {
     const { service, users, auditEvents } = build();
     seed(users, { id: 'u1' });
 
-    await service.requestPasswordReset('u1@acme.test');
+    await service.processPasswordReset('u1@acme.test');
 
     expect(auditEvents).toContainEqual(
       expect.objectContaining({
@@ -275,7 +287,7 @@ describe('IamService — IAM audit coverage', () => {
     const { service, users, auditEvents } = build();
     seed(users, { id: 'u1', status: UserStatus.LOCKED });
 
-    await service.requestPasswordReset('u1@acme.test');
+    await service.processPasswordReset('u1@acme.test');
 
     expect(auditEvents).toContainEqual(
       expect.objectContaining({
@@ -289,9 +301,58 @@ describe('IamService — IAM audit coverage', () => {
   it('a password-reset request for an unknown address writes nothing (no tenant to scope it to)', async () => {
     const { service, auditEvents } = build();
 
-    await service.requestPasswordReset('nobody@acme.test');
+    await service.processPasswordReset('nobody@acme.test');
 
     expect(auditEvents).toHaveLength(0);
+  });
+
+  // Anton, staging review 2026-12-17 (HIGH 3): a known address paid for a
+  // token write, a tenant read, a mail round trip and an audit row before the
+  // response; an unknown one returned at once. The response now waits on none
+  // of it, whichever the address.
+  describe('POST /auth/forgot-password answers before any work, the same for every address', () => {
+    it('resolves { ok: true } while the mail for a known address is still in flight; the work then completes', async () => {
+      const { service, users, mailService, auditEvents } = build();
+      seed(users, { id: 'u1' });
+      let finish: (v: unknown) => void = () => undefined;
+      mailService.sendPasswordReset.mockImplementation(() => new Promise((r) => (finish = r)) as any);
+      await expect(service.requestPasswordReset('u1@acme.test')).resolves.toEqual({ ok: true });
+      expect(auditEvents).toHaveLength(0); // nothing done before the answer
+      await new Promise((r) => setImmediate(r));
+      for (let i = 0; i < 20 && !mailService.sendPasswordReset.mock.calls.length; i++) {
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(mailService.sendPasswordReset).toHaveBeenCalledTimes(1);
+      finish({ delivered: true });
+      for (let i = 0; i < 20 && !auditEvents.length; i++) await new Promise((r) => setImmediate(r));
+      expect(auditEvents.map((a) => a.action)).toContain(AuditAction.PASSWORD_RESET_REQUESTED);
+    });
+
+    it('the same answer for an unknown, a locked and a known address, and no lookup before it', async () => {
+      const { service, users, userRepo } = build();
+      seed(users, { id: 'u1' });
+      seed(users, { id: 'u2', status: UserStatus.LOCKED });
+      const findOne = jest.spyOn(userRepo, 'findOne');
+      const answers = [
+        service.requestPasswordReset('nobody@acme.test'),
+        service.requestPasswordReset('u2@acme.test'),
+        service.requestPasswordReset('u1@acme.test'),
+      ];
+      // Synchronously after the calls: no lookup has run yet.
+      expect(findOne).not.toHaveBeenCalled();
+      expect(await Promise.all(answers)).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
+    });
+
+    it('a failure in the work after the answer is logged, never thrown at the caller', async () => {
+      const { service, users, mailService } = build();
+      seed(users, { id: 'u1' });
+      mailService.sendPasswordReset.mockRejectedValue(new Error('resend down'));
+      const error = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+      await expect(service.requestPasswordReset('u1@acme.test')).resolves.toEqual({ ok: true });
+      for (let i = 0; i < 30 && !error.mock.calls.length; i++) await new Promise((r) => setImmediate(r));
+      expect(String(error.mock.calls[0]?.[0])).toMatch(/Password reset/);
+      expect(String(error.mock.calls[0]?.[0])).not.toContain('u1@acme.test');
+    });
   });
 
   it('redeeming an invite token writes a TOKEN_REDEEMED row naming the token type', async () => {
@@ -434,6 +495,43 @@ describe('IamService — IAM audit coverage', () => {
   });
 
   describe('updateUser', () => {
+    // Owen, 2026-12-17: `save` wrote back the whole `attributes` read at the
+    // start, wiping MFA state written in between (or restoring an old
+    // challenge). updateUser now writes only the key it owns.
+    describe('never writes back attributes it read earlier', () => {
+      const concurrentMfaWrite = (users: any[], userRepo: any) => {
+        const original = userRepo.findOne.getMockImplementation();
+        userRepo.findOne.mockImplementationOnce(async (q: any) => {
+          const loaded = await original(q);
+          // Between the read and the save, a sign-in records its MFA step.
+          users[0].attributes = { ...users[0].attributes, mfaLastStep: 200 };
+          delete users[0].attributes.mfaChallenge;
+          return loaded;
+        });
+      };
+
+      it('a name edit leaves attributes exactly as the database has them', async () => {
+        const { service, users, userRepo } = build();
+        seed(users, { id: 'u1', attributes: { department: 'Ops', mfaLastStep: 100, mfaChallenge: { jti: 'old', attempts: 0 } } });
+        concurrentMfaWrite(users, userRepo);
+        await service.updateUser(T, 'u1', { firstName: 'Renamed' }, ADMIN);
+        expect(users[0].firstName).toBe('Renamed');
+        expect(users[0].attributes).toEqual({ department: 'Ops', mfaLastStep: 200 });
+      });
+
+      it("a department edit merges that one key, keeps the MFA keys, and answers with the new department", async () => {
+        const { service, users, userRepo } = build();
+        seed(users, { id: 'u1', attributes: { department: 'Ops', mfaLastStep: 100, mfaChallenge: { jti: 'old', attempts: 0 } } });
+        concurrentMfaWrite(users, userRepo);
+        const out: any = await service.updateUser(T, 'u1', { department: 'Legal' }, ADMIN);
+        expect(users[0].attributes).toEqual({ department: 'Legal', mfaLastStep: 200 });
+        expect(out.department).toBe('Legal');
+        const sql = userRepo.query.mock.calls.find((c: any[]) => /user:department/.test(c[0]));
+        expect(sql[0]).toMatch(/WHERE id = \$1 AND "tenantId" = \$2/);
+        expect(sql[1]).toEqual(['u1', T, 'Legal']);
+      });
+    });
+
     it('a role change writes a ROLE_CHANGED row with before/after', async () => {
       const { service, users, auditEvents } = build();
       seed(users, { id: 'u1', roles: [PlatformRole.STAFF] });

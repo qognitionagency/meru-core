@@ -65,7 +65,8 @@ describe('JwtStrategy — session binding', () => {
     // login(), this goes red instead of the bypass silently reopening.
     const jwtService = new JwtService({ secret: SECRET });
     const iam = new IamService(
-      {} as any,
+      // login() records the challenge on the user first (single-use, 2026-12-17).
+      { query: async () => [[], 1] } as any,
       {} as any,
       {} as any,
       {} as any,

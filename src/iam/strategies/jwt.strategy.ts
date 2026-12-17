@@ -87,6 +87,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       : payload.roles;
 
     // Payload is attached to request.user
+    // The operator behind an impersonated request, into the request's ALS
+    // store here, where the signed claim is read: guards run before
+    // TenantBindingInterceptor, so an audit row a guard writes would
+    // otherwise name only the impersonated user (Owen, 2026-12-17). A copy.
+    const store = TenantContext.get();
+    if (store && payload.imp) store.impersonatedBy = { ...payload.imp };
+
     return {
       id: payload.sub,
       email: payload.email,

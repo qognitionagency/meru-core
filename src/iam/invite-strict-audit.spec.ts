@@ -36,6 +36,7 @@ describe('IamService.inviteUser — strict audit path (ADR 0023 D14)', () => {
     tokenError?: unknown;
     auditFailsOn?: (dto: any) => boolean;
     invitesThisHour?: number;
+    mail?: { configured: boolean; delivered: boolean; appUrl: string | null };
   } = {}) {
     const log: string[] = [];
     const users: Array<Record<string, any>> = [...(opts.existing ?? [])];
@@ -51,6 +52,8 @@ describe('IamService.inviteUser — strict audit path (ADR 0023 D14)', () => {
       insert: jest.fn(async (row: any) => {
         log.push('insert');
         if (opts.insertError) throw opts.insertError;
+        // As the database does: `createdAt` comes back from the insert.
+        row.createdAt = new Date();
         users.push({ ...row });
         return { identifiers: [{ id: row.id }] };
       }),
@@ -82,11 +85,13 @@ describe('IamService.inviteUser — strict audit path (ADR 0023 D14)', () => {
       }),
     };
 
+    const m = opts.mail ?? { configured: false, delivered: false, appUrl: 'https://app.example.test' };
     const mail = {
-      appUrl: 'https://app.example.test',
+      appUrl: m.appUrl,
+      isConfigured: () => m.configured,
       sendInvite: jest.fn(async () => {
         log.push('mail');
-        return { delivered: false };
+        return { delivered: m.appUrl ? m.delivered : false };
       }),
     };
     const auditService = {
@@ -202,14 +207,70 @@ describe('IamService.inviteUser — strict audit path (ADR 0023 D14)', () => {
   });
 
   describe('checks run before the request row, so they write nothing (D14.C2)', () => {
-    it('an address already registered: the one 409, no audit row', async () => {
+    it("an address already registered IN THE CALLER'S FIRM: the one 409, no audit row", async () => {
       const { service, audit, userRepo } = build({
-        existing: [{ id: 'x', tenantId: 'tenant-2', email: 'taken@else.test' }],
+        existing: [{ id: 'x', tenantId: T, email: 'taken@acme.test' }],
       });
-      const err = (await invite(service, 'taken@else.test').catch((e) => e)) as HttpException;
+      const err = (await invite(service, 'taken@acme.test').catch((e) => e)) as HttpException;
       expect(err).toBeInstanceOf(ConflictException);
       expect((err.getResponse() as any).message).toBe(INVITE_EMAIL_TAKEN);
       expect(audit).toHaveLength(0);
+      expect(userRepo.insert).not.toHaveBeenCalled();
+    });
+
+    // Anton, staging review 2026-12-17 (MEDIUM 7), and Owen's FIX the same
+    // day: an address held only by ANOTHER firm is answered as a new invite,
+    // and that answer must not differ from a real one in the same call.
+    describe('an address held only by ANOTHER firm (firm_admin caller)', () => {
+      const OTHER = [{ id: 'x', tenantId: 'tenant-2', email: 'taken@else.test' }];
+      const norm = (r: any) => ({
+        ...r,
+        id: typeof r.id === 'string' && UUID.test(r.id) ? '<uuid>' : r.id,
+        email: '<email>',
+        createdAt: r.createdAt instanceof Date ? '<date>' : r.createdAt,
+        inviteUrl: typeof r.inviteUrl === 'string' ? r.inviteUrl.replace(/token=[^&]+/, 'token=<t>') : r.inviteUrl,
+      });
+      const pair = async (mail?: { configured: boolean; delivered: boolean; appUrl: string | null }) => {
+        const real = await build({ mail }).service.inviteUser(T, { email: 'new@acme.test', role: PlatformRole.STAFF, firstName: 'A' }, ADMIN, ADMIN_ROLES);
+        const w = build({ mail, existing: OTHER });
+        const decoy = await w.service.inviteUser(T, { email: 'taken@else.test', role: PlatformRole.STAFF, firstName: 'A' }, ADMIN, ADMIN_ROLES);
+        return { real, decoy, w };
+      };
+
+      it.each([
+        ['mail configured and delivering, APP_URL set', { configured: true, delivered: true, appUrl: 'https://app.example.test' }],
+        ['mail not configured, APP_URL set', { configured: false, delivered: false, appUrl: 'https://app.example.test' }],
+        ['APP_URL unset (no link, a reason code)', { configured: true, delivered: true, appUrl: null }],
+      ])('%s: same keys and every non-identifier value equal to a real invite', async (_l, mail) => {
+        const { real, decoy } = await pair(mail as any);
+        expect(Object.keys(decoy).sort()).toEqual(Object.keys(real).sort());
+        expect(decoy.createdAt).toBeInstanceOf(Date);
+        expect(norm(decoy)).toEqual(norm(real));
+      });
+
+      it('counts against the hourly invite limit: one spent invite token by this actor in this firm, never redeemable', async () => {
+        const { w } = await pair();
+        expect(w.authTokenRepo.save).toHaveBeenCalledTimes(1);
+        expect(w.authTokenRepo.save.mock.calls[0][0]).toMatchObject({
+          tenantId: T, issuedBy: ADMIN.id, type: 'invite', usedAt: expect.any(Date),
+        });
+      });
+
+      it("creates no user, sends no mail and touches nothing of the other firm's", async () => {
+        const { decoy, w } = await pair();
+        expect(w.userRepo.insert).not.toHaveBeenCalled();
+        expect(w.mail.sendInvite).not.toHaveBeenCalled();
+        expect(decoy.id).not.toBe('x');
+        expect(JSON.stringify(decoy)).not.toContain('tenant-2');
+      });
+    });
+
+    it('a platform_admin, who may know, gets the truthful 409 for an address in another firm', async () => {
+      const { service, userRepo } = build({ existing: [{ id: 'x', tenantId: 'tenant-2', email: 'taken@else.test' }] });
+      const err = await service
+        .inviteUser(T, { email: 'taken@else.test', role: PlatformRole.STAFF }, ADMIN, [PlatformRole.PLATFORM_ADMIN])
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
       expect(userRepo.insert).not.toHaveBeenCalled();
     });
 

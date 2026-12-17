@@ -134,6 +134,13 @@ export const INVITE_RATE_LIMIT_PER_HOUR = 20;
  * The single refusal for an invite whose address is already a user anywhere
  * on the platform. Deliberately says nothing about where.
  */
+/**
+ * Code attempts allowed on one MFA sign-in challenge (Anton, 2026-12-17).
+ * Per challenge; the per-source and per-account limits of
+ * `MfaAttemptLimitInterceptor` still apply on top.
+ */
+export const MFA_CHALLENGE_MAX_ATTEMPTS = 5;
+
 export const INVITE_EMAIL_TAKEN =
   'That email address is already registered. Use a different address.';
 
@@ -459,11 +466,28 @@ export class IamService {
   async login(user: UserPayload, context: SessionContext = {}) {
     // If MFA is enabled but not yet verified, return temporary token
     if (user.mfaEnabled) {
+      // One challenge per sign-in, recorded on the user (Anton, 2026-12-17):
+      // `verifyMfaLogin` accepts only the latest challenge, at most
+      // MFA_CHALLENGE_MAX_ATTEMPTS codes on it, and closes it on success. A
+      // newer sign-in replaces it. If it cannot be recorded, the sign-in
+      // fails here rather than issuing a challenge that can never verify.
+      const jti = crypto.randomUUID();
+      const opened = await TenantContext.runAsSystem('open MFA challenge', () =>
+        this.updateMfaState(
+          `/* mfa:open */
+           UPDATE users
+              SET attributes = jsonb_set(COALESCE(attributes, '{}'::jsonb), '{mfaChallenge}',
+                                         jsonb_build_object('jti', $3::text, 'attempts', 0))
+            WHERE id = $1 AND "tenantId" = $2`,
+          [user.id, user.tenantId, jti],
+        ),
+      );
+      if (!opened) throw new UnauthorizedException('Invalid email or password');
       return {
         requiresMfa: true,
         userId: user.id,
         temporaryToken: this.jwtService.sign(
-          { sub: user.id, mfaPending: true },
+          { sub: user.id, mfaPending: true, jti },
           { expiresIn: '5m' },
         ),
       };
@@ -761,7 +785,7 @@ export class IamService {
     token: string,
     context: SessionContext = {},
   ) {
-    let challenge: { sub?: string; mfaPending?: boolean };
+    let challenge: { sub?: string; mfaPending?: boolean; jti?: string };
     try {
       challenge = this.jwtService.verify(temporaryToken);
     } catch {
@@ -770,9 +794,11 @@ export class IamService {
 
     // An ordinary access token must not be accepted here — it would turn this
     // route into a way to mint a full session from a half-scoped credential.
-    if (!challenge?.mfaPending || !challenge.sub) {
+    // A challenge with no `jti` predates single-use challenges: refused.
+    if (!challenge?.mfaPending || !challenge.sub || typeof challenge.jti !== 'string') {
       throw new UnauthorizedException('MFA challenge is invalid or expired');
     }
+    const jti = challenge.jti;
 
     // Bootstrap lookup, same as login(): the tenant is what this resolves, so
     // there is nothing bound yet and RLS would filter the row away.
@@ -796,8 +822,53 @@ export class IamService {
       throw new BadRequestException('MFA not configured');
     }
 
-    const isValid = authenticator.check(token, user.mfaSecret);
-    if (!isValid) throw new UnauthorizedException('Invalid MFA token');
+    // Tenant scope for the three MFA statements: `id` AND `"tenantId"` of the
+    // user row just resolved, under runAsSystem (nothing is bound yet on this
+    // public route); never anything from the request but the challenge's
+    // signed `sub` and `jti`. Each is one conditional UPDATE, so two
+    // concurrent submissions cannot both claim the last attempt or both
+    // accept one code.
+    const claimed = await TenantContext.runAsSystem('claim MFA attempt', () =>
+      this.updateMfaState(
+        `/* mfa:attempt */
+         UPDATE users
+            SET attributes = jsonb_set(attributes, '{mfaChallenge,attempts}',
+                  to_jsonb(COALESCE((attributes #>> '{mfaChallenge,attempts}')::int, 0) + 1))
+          WHERE id = $1 AND "tenantId" = $2
+            AND attributes #>> '{mfaChallenge,jti}' = $3
+            AND COALESCE((attributes #>> '{mfaChallenge,attempts}')::int, 0) < $4`,
+        [user.id, user.tenantId, jti, MFA_CHALLENGE_MAX_ATTEMPTS],
+      ),
+    );
+    if (!claimed) {
+      throw new UnauthorizedException(
+        'This sign-in can no longer be completed. Sign in again.',
+      );
+    }
+
+    const delta = authenticator.checkDelta(token, user.mfaSecret);
+    if (delta === null) throw new UnauthorizedException('Invalid MFA token');
+    // The time step the code belongs to, so it can be accepted once only.
+    const { epoch, step } = authenticator.allOptions();
+    const timeStep = Math.floor(epoch / 1000 / step) + delta;
+
+    const accepted = await TenantContext.runAsSystem('accept MFA code', () =>
+      this.updateMfaState(
+        `/* mfa:accept */
+         UPDATE users
+            SET attributes = (attributes - 'mfaChallenge')
+                             || jsonb_build_object('mfaLastStep', $4::bigint)
+          WHERE id = $1 AND "tenantId" = $2
+            AND attributes #>> '{mfaChallenge,jti}' = $3
+            AND COALESCE((attributes ->> 'mfaLastStep')::bigint, -1) < $4`,
+        [user.id, user.tenantId, jti, timeStep],
+      ),
+    );
+    if (!accepted) {
+      throw new UnauthorizedException(
+        'This code has already been used. Wait for the next code.',
+      );
+    }
 
     const payload: UserPayload = {
       id: user.id,
@@ -1216,13 +1287,29 @@ export class IamService {
       () => this.userRepo.findOne({ where: { email: dto.email } }),
     );
 
-    // One message whichever tenant holds the address (ADR 0028 C11, row 43;
-    // ADR 0023 D14.C3). Two messages let a firm_admin test, address by
-    // address, whether someone is a user of another firm on the platform.
-    // The 409 itself still says "registered somewhere" — unavoidable while
-    // `users.email` is globally unique.
+    // Within the caller's own firm a 409 is useful and discloses nothing the
+    // caller cannot already list. An address held only by ANOTHER firm is
+    // answered exactly as a new invite would be (Anton, 2026-12-17): the 409
+    // let any firm_admin test, address by address, whether someone has an
+    // account anywhere on the platform. Distinguished by the existing row's
+    // `tenantId` against the caller's (from the JWT, or the operator route's
+    // target), never anything in the request.
+    // A platform_admin may know where an address is registered: the plain 409.
     if (existing) {
-      throw new ConflictException(INVITE_EMAIL_TAKEN);
+      if (
+        existing.tenantId === tenantId ||
+        actorRoles.includes(PlatformRole.PLATFORM_ADMIN)
+      ) {
+        throw new ConflictException(INVITE_EMAIL_TAKEN);
+      }
+      return this.undisclosedInvite(
+        tenantId,
+        dto,
+        credential,
+        requestedRole,
+        actorRoles,
+        invitedBy?.id,
+      );
     }
 
     // Unusable by construction: never returned, never sent anywhere. It exists
@@ -1366,6 +1453,84 @@ export class IamService {
         token,
         actorRoles.includes(PlatformRole.PLATFORM_ADMIN),
       ),
+    };
+  }
+
+  /**
+   * The answer to an invite of an address another firm holds, for a caller
+   * who is not a platform_admin: the keys and value rules of a new invite in
+   * this environment, with no user created and no mail sent (Anton, Owen,
+   * 2026-12-17).
+   *
+   * - One invite-token row is written, already spent (`usedAt` now), for this
+   *   actor in this firm: it counts against the hourly invite limit exactly
+   *   as a real invite does, and the link carries ITS token, which redeems as
+   *   "invalid or expired" like any spent link. No user row exists for its
+   *   `userId` (no foreign key on `auth_tokens.userId`).
+   * - `createdAt` is now; a real invite's comes back from the insert.
+   * - `inviteUrl` and its error code follow `APP_URL` exactly as a real
+   *   invite's do.
+   * - `inviteSent` follows the same configuration rules (false with no
+   *   `APP_URL` or no mail provider). It CANNOT follow a real invite when
+   *   mail is configured: a real invite reports the provider's answer for
+   *   that recipient (false when Resend refuses it, as it does for every
+   *   recipient while the sending domain is unverified); this reports true,
+   *   because finding out would mean sending mail to the address.
+   * - Also not identical, and not fixable without per-firm membership: no
+   *   user appears in the firm's list, no invite audit rows are written to
+   *   the firm's audit log, and timing differs (no insert, no mail call).
+   * Tenant scope: the token row is written on the caller's RLS-bound
+   * connection with `tenantId` from the caller's JWT; nothing of the other
+   * firm is read beyond the global email lookup the caller already made.
+   */
+  private async undisclosedInvite(
+    tenantId: string,
+    dto: { email: string; firstName?: string; lastName?: string; department?: string },
+    credential: { number: string | null; type: string | null },
+    requestedRole: string,
+    actorRoles: string[],
+    actorId: string | undefined,
+  ) {
+    await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+    const user = this.userRepo.create({
+      id: crypto.randomUUID(),
+      email: dto.email,
+      tenantId,
+      firstName: dto.firstName,
+      lastName: dto.lastName,
+      status: UserStatus.INVITED,
+      provider: AuthProvider.LOCAL,
+      roles: [requestedRole],
+      attributes: dto.department ? { department: dto.department } : {},
+      practitionerCredential: credential.number,
+      practitionerCredentialType: credential.type,
+    });
+    user.createdAt = new Date();
+
+    // Same format as a real token (`issueAuthToken`); stored spent.
+    const token = crypto.randomBytes(32).toString('base64url');
+    await this.authTokenRepo.save(
+      this.authTokenRepo.create({
+        tenantId,
+        userId: user.id,
+        type: AuthTokenType.INVITE,
+        tokenHash: this.hashToken(token),
+        expiresAt: new Date(Date.now() + this.INVITE_TTL_DAYS * 24 * 60 * 60 * 1000),
+        issuedBy: actorId ?? null,
+        usedAt: new Date(),
+      }),
+    );
+
+    this.logger.warn(
+      `Invite to tenant ${tenantId} of ${maskEmail(dto.email)}, an address another ` +
+        `tenant holds: answered as a new invite, nothing created or sent`,
+    );
+    const inviteSent =
+      !!this.mailService.appUrl && (this.mailService.isConfigured?.() ?? false);
+    return {
+      ...this.toDirectoryUser(user),
+      inviteSent,
+      ...this.inviteLink(token, actorRoles.includes(PlatformRole.PLATFORM_ADMIN)),
     };
   }
 
@@ -1650,9 +1815,13 @@ export class IamService {
     if (updates.lastName !== undefined) user.lastName = updates.lastName;
     if (updates.status !== undefined) user.status = updates.status;
     if (updates.role !== undefined) user.roles = [updates.role];
-    if (updates.department !== undefined) {
-      user.attributes = { ...user.attributes, department: updates.department };
-    }
+    // `attributes` is never saved from this stale copy (Owen, 2026-12-17):
+    // `save` compares with the row as it is NOW and would write back what was
+    // read above, wiping MFA state written in between (`mfaLastStep`) or
+    // restoring a closed challenge. TypeORM skips an undefined property; the
+    // department is merged as its one key below.
+    const readAttributes = user.attributes;
+    (user as Partial<User>).attributes = undefined;
     if (credentialRequested) {
       // Written as a pair, always. Clearing one clears both — a firm removing
       // someone from its register removes the whole credential, never leaving
@@ -1748,8 +1917,27 @@ export class IamService {
       });
     }
 
-    await this.auditedChange(steps, () => this.userRepo.save(user));
+    await this.auditedChange(steps, async () => {
+      const saved = await this.userRepo.save(user);
+      if (updates.department !== undefined) {
+        // Only the key this method owns. Tenant scope: `id` AND `"tenantId"`,
+        // the tenant from the caller's JWT, on the RLS-bound connection.
+        await this.userRepo.query(
+          `/* user:department */
+           UPDATE users
+              SET attributes = COALESCE(attributes, '{}'::jsonb)
+                               || jsonb_build_object('department', $3::text)
+            WHERE id = $1 AND "tenantId" = $2`,
+          [user.id, tenantId, updates.department],
+        );
+      }
+      return saved;
+    });
 
+    user.attributes = {
+      ...(readAttributes ?? {}),
+      ...(updates.department !== undefined ? { department: updates.department } : {}),
+    };
     return this.toDirectoryUser(user);
   }
 
@@ -1924,6 +2112,23 @@ export class IamService {
   }
 
   /**
+   * One conditional UPDATE on `users`; true when it changed a row. TypeORM's
+   * postgres driver answers an UPDATE through `query()` as `[rows, rowCount]`.
+   *
+   * MFA state lives under two keys of `users.attributes` (`mfaChallenge`,
+   * `mfaLastStep`), written only by these single-statement `jsonb_set` / `-`
+   * / `||` updates. Dedicated columns would be cleaner and need a schema
+   * change; not made here. `[Kyle: columns or this?]`
+   */
+  private async updateMfaState(sql: string, params: unknown[]): Promise<boolean> {
+    const raw: unknown = await this.userRepo.query(sql, params);
+    if (Array.isArray(raw) && raw.length === 2 && typeof raw[1] === 'number') {
+      return raw[1] > 0;
+    }
+    return false;
+  }
+
+  /**
    * The user an MFA challenge token belongs to, or null.
    *
    * For the per-account MFA attempt limit (Anton, 2026-11-17, #6;
@@ -1944,14 +2149,44 @@ export class IamService {
   }
 
   /**
-   * Begin a password reset.
+   * Begin a password reset: answer at once, the same for every address, and
+   * do the work after (Anton, 2026-12-17).
    *
-   * Always resolves the same way regardless of whether the address exists.
+   * The body was always constant; the TIME was not. A known address paid for
+   * a token write, a tenant read, a mail round trip and an audit row before
+   * the answer, an unknown one returned straight away, so response time said
+   * whether an account existed. Now nothing is awaited before the answer.
+   *
+   * Not the queue: `queue_jobs` would have to carry the raw token (stored
+   * SHA-256-only everywhere else) and its `email:send` handler is a stub that
+   * sends nothing (`queue.processor.ts`). So the work runs in this process,
+   * detached from the request, and a failure is logged, never returned.
+   * That needs a long-lived process (Render). On a serverless host (the
+   * Vercel deployment) work after the response may be frozen or dropped.
+   */
+  async requestPasswordReset(email: string): Promise<{ ok: true }> {
+    setImmediate(() => {
+      this.processPasswordReset(email).catch((err: unknown) => {
+        this.logger.error(
+          `Password reset for ${maskEmail(email)} failed after the response: ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      });
+    });
+    return { ok: true };
+  }
+
+  /**
+   * The reset work, run after `requestPasswordReset` has answered.
+   *
    * Reporting "no such user" would turn this endpoint into a free membership
    * oracle for anyone with a list of email addresses, and the response is
    * public. The work is identical either way; only the email differs.
+   * Tenant scope: the lookup is a bootstrap read under `runAsSystem` (the
+   * tenant is what it discovers); every write names the matched row's
+   * `tenantId`, never anything the caller supplied.
    */
-  async requestPasswordReset(email: string): Promise<{ ok: true }> {
+  async processPasswordReset(email: string): Promise<{ ok: true }> {
     // Bootstrap lookup: an unauthenticated caller supplies only an email, so
     // the tenant is what this discovers.
     const user = await TenantContext.runAsSystem(

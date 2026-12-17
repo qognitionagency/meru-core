@@ -55,6 +55,7 @@ import { VerifyVacDto } from './dto/verify-vac.dto';
 import { DismissVacAlertDto } from './dto/dismiss-vac-alert.dto';
 import { RecordCardAuthorityDto } from './dto/record-card-authority.dto';
 import { RevokeCardAuthorityDto } from './dto/revoke-card-authority.dto';
+import { CountryPackGuard, CountryPackRecordType } from '../tenant/guards/country-pack.guard';
 
 @Controller('crm')
 @ApiTags('crm')
@@ -207,7 +208,10 @@ export class CrmController {
   }
 
   @Post('entities')
-  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  // ADR 0037 D3: refused for a firm with no country pack when
+  // COUNTRY_PACK_ENFORCEMENT=on, for record types a pack binds; off by default.
+  @UseGuards(AuthGuard('jwt'), PolicyGuard, CountryPackGuard)
+  @CountryPackRecordType('body')
   // Staff only, matching `POST /payments` — a client cannot invoice
   // themselves and cannot open a case on themselves either. Every other
   // route on `own` scope in this controller is read-only by design (see
@@ -360,7 +364,9 @@ export class CrmController {
   }
 
   @Patch('entities/:id')
-  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  // ADR 0037 D3 (see POST above); the record's stored type decides.
+  @UseGuards(AuthGuard('jwt'), PolicyGuard, CountryPackGuard)
+  @CountryPackRecordType('entityParam')
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({
     summary: 'Update a CRM entity (partial)',

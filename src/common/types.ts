@@ -103,6 +103,13 @@ export enum MeruErrorCode {
    * endpoint into an oracle for which invites are live.
    */
   TENANT_SIGNUP_INVITE_INVALID = 'MER-TENANT-0009',
+  /**
+   * ADR 0037 D3: the firm has no country pack and no operator decision, in a
+   * vertical that has country packs, so its record writes are refused while
+   * `COUNTRY_PACK_ENFORCEMENT=on`. Reads still work. 0010 to 0015 are claimed
+   * by ADRs 0017, 0028 and 0035.
+   */
+  TENANT_COUNTRY_PACK_REQUIRED = 'MER-TENANT-0016',
 
   // Validation (MER-VAL-xxxx)
   VALIDATION_ERROR = 'MER-VAL-0001',

@@ -34,6 +34,7 @@ import {
 } from './dto/payment.dto';
 import { paginated } from '../common/paginated';
 import type { AuthenticatedRequest } from '../common/types';
+import { CountryPackGuard } from '../tenant/guards/country-pack.guard';
 
 /**
  * The firm's receivables — what its clients owe it.
@@ -175,6 +176,9 @@ export class PaymentsController {
   }
 
   @Post('schedule')
+  // ADR 0037 D3: refused for a firm with no country pack when
+  // COUNTRY_PACK_ENFORCEMENT=on; off by default.
+  @UseGuards(CountryPackGuard)
   @Roles(
     PlatformRole.PLATFORM_ADMIN,
     PlatformRole.FIRM_ADMIN,
@@ -272,6 +276,9 @@ export class PaymentsController {
   }
 
   @Post()
+  // ADR 0037 D3: refused for a firm with no country pack when
+  // COUNTRY_PACK_ENFORCEMENT=on; off by default.
+  @UseGuards(CountryPackGuard)
   @Roles(
     PlatformRole.PLATFORM_ADMIN,
     PlatformRole.FIRM_ADMIN,

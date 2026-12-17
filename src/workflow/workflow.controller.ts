@@ -26,6 +26,7 @@ import { PolicyGuard } from '../iam/guards/policy.guard';
 import { PackWorkflowService } from './services/pack-workflow.service';
 import { Roles } from '../iam/decorators/roles.decorator';
 import { PlatformRole } from '../iam/enums/platform-role.enum';
+import { CountryPackGuard } from '../tenant/guards/country-pack.guard';
 
 @ApiTags('workflows')
 @Controller('workflows')
@@ -253,6 +254,9 @@ export class WorkflowController {
   }
 
   @Post('instances/:id/transition')
+  // ADR 0037 D3: refused for a firm with no country pack when
+  // COUNTRY_PACK_ENFORCEMENT=on; off by default.
+  @UseGuards(CountryPackGuard)
   @Roles(PlatformRole.STAFF, PlatformRole.FIRM_ADMIN)
   @ApiOperation({
     summary: 'Execute a state transition',

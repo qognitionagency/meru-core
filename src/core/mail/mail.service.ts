@@ -39,7 +39,12 @@ export interface MailMessage {
  * constructed URLs is how a working email and a broken operator fallback end
  * up differing by a path segment nobody notices until onboarding fails.
  */
-export function inviteUrlFor(appUrl: string, token: string): string {
+export function inviteUrlFor(
+  appUrl: string | null,
+  token: string,
+): string | null {
+  // No configured base, no link (see `readAppUrl`).
+  if (!appUrl) return null;
   // `/reset-password`, NOT `/accept-invite`.
   //
   // `/accept-invite` was never built. Every invitation this product has ever
@@ -85,8 +90,57 @@ export function inviteUrlFor(appUrl: string, token: string): string {
  * authenticated caller over TLS. That is the same audience with a far smaller
  * blast radius.
  */
+/**
+ * The one environment variable every emailed link is built from.
+ *
+ * `APP_URL` — the absolute http(s) origin of the product app THIS API serves
+ * (dev: the dev app's host; production: the production app's host). Read once
+ * at construction. Nothing else feeds a link: no fallback host, no derivation
+ * from the request, no second variable.
+ */
+export const APP_URL_KEY = 'APP_URL';
+
+const APP_URL_UNSET =
+  `${APP_URL_KEY} is not set to an absolute http(s) URL on this API, so no ` +
+  `link can be built and no email carrying one is sent. Set ${APP_URL_KEY} to ` +
+  `the origin of the product app this environment serves.`;
+
+/**
+ * `APP_URL`, validated, trailing slash dropped — or null.
+ *
+ * There used to be a fallback host (`app.immistack.com`, before that the
+ * NXDOMAIN `app.meru.com`). On dev, with `APP_URL` unset, that sent invite and
+ * reset links pointing at PRODUCTION (partner-journey simulation,
+ * 2026-12-17): a dev token on a production page, and a production page
+ * telling the user the link is invalid. A missing setting must fail closed,
+ * not pick an environment. A value that is not an absolute http(s) URL —
+ * `app.immistack.com` with no scheme, say — is a broken link too, so it is
+ * treated as unset.
+ */
+function readAppUrl(config: ConfigService): string | null {
+  const raw = config.get<string>(APP_URL_KEY)?.trim();
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    return raw.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `jane.citizen@example.test` → `j***@example.test`: enough for support to
+ * match a complaint to a line, not enough to read the address back.
+ */
+export function maskEmail(address: string): string {
+  const at = address.lastIndexOf('@');
+  if (at <= 0) return '***';
+  return `${address[0]}***${address.slice(at)}`;
+}
+
 function describeUndelivered(message: MailMessage): string {
-  return `to=${message.to} subject="${message.subject}" (body withheld — contains a credential; use the inviteUrl returned by the API to recover)`;
+  return `to=${maskEmail(message.to)} subject="${message.subject}" (body withheld — contains a credential; use the inviteUrl returned by the API to recover)`;
 }
 
 @Injectable()
@@ -94,7 +148,8 @@ export class MailService {
   private readonly logger = new Logger(MailService.name);
   private readonly resend: Resend | null;
   private readonly from: string;
-  readonly appUrl: string;
+  /** The validated `APP_URL`, or null when unset or malformed (fail closed). */
+  readonly appUrl: string | null;
 
   constructor(private readonly config: ConfigService) {
     const apiKey = config.get<string>('RESEND_API_KEY');
@@ -105,19 +160,13 @@ export class MailService {
     // fine for a first smoke test, useless in production, hence the warning.
     this.from =
       config.get<string>('RESEND_FROM') ?? 'Meru <onboarding@resend.dev>';
-    // `app.meru.com` used to be the fallback. It is **NXDOMAIN** — the
-    // workspace `CLAUDE.md` §4 domain table records that it does not resolve
-    // and the dashboard has no public hostname today. Every link in every
-    // email this service sends is one a customer clicks, so a fallback that
-    // cannot resolve turns an unset variable into a dead link rather than a
-    // loud failure. `app.immistack.com` is the one product hostname that is
-    // verified live and serving the app the invite flow actually lives in.
-    this.appUrl = config.get<string>('APP_URL') ?? 'https://app.immistack.com';
-
-    if (!config.get<string>('APP_URL')) {
-      this.logger.warn(
-        `APP_URL is unset — every emailed link will point at ${this.appUrl}. ` +
-          'Set it explicitly per environment rather than relying on this.',
+    // No fallback host, deliberately — see `readAppUrl`.
+    this.appUrl = readAppUrl(config);
+    if (!this.appUrl) {
+      this.logger.error(
+        `${APP_URL_UNSET} Invites, signup invites, welcome mail and password ` +
+          `resets will not be sent, and operator-facing link fields ` +
+          `will be null with the reason alongside.`,
       );
     }
 
@@ -146,6 +195,29 @@ export class MailService {
   }
 
   /**
+   * Why no link can be built, naming the variable — or null when `APP_URL`
+   * is configured. Callers that hand a link to an operator return this
+   * alongside a null link, so the operator sees the configuration error
+   * rather than an empty field.
+   */
+  linkConfigError(): string | null {
+    return this.appUrl ? null : APP_URL_UNSET;
+  }
+
+  /**
+   * The single refusal for a link-carrying message when `APP_URL` is not
+   * configured. Never throws (same contract as `send`); never logs the token.
+   */
+  private refuseUnlinked(to: string, kind: string): { delivered: false; reason: string } {
+    // Masked (Owen, 2026-12-17): a log line is read by more people than the
+    // mailbox's owner, and the address is personal data.
+    this.logger.error(
+      `[mail-link-unconfigured] ${kind} to=${maskEmail(to)} not sent: ${APP_URL_UNSET}`,
+    );
+    return { delivered: false, reason: APP_URL_UNSET };
+  }
+
+  /**
    * Send a message. Never throws.
    *
    * Mail is a side effect of flows that must complete regardless — a user has
@@ -153,7 +225,9 @@ export class MailService {
    * not leak "this address exists" through a 500. Failures are logged and
    * reported in the return value.
    */
-  async send(message: MailMessage): Promise<{ delivered: boolean }> {
+  async send(
+    message: MailMessage,
+  ): Promise<{ delivered: boolean; reason?: string }> {
     if (!this.resend) {
       this.logger.warn(
         `[mail-not-configured] ${describeUndelivered(message)}`,
@@ -176,19 +250,19 @@ export class MailService {
       // mail would never arrive.
       if (error) {
         this.logger.error(
-          `Mail to ${message.to} rejected by Resend: ${error.name} — ${error.message}`,
+          `Mail to ${maskEmail(message.to)} rejected by Resend: ${error.name} — ${error.message}`,
         );
         this.logger.warn(`[mail-undelivered] ${describeUndelivered(message)}`);
         return { delivered: false };
       }
 
       this.logger.log(
-        `Mail sent to ${message.to}: ${message.subject} (id: ${data?.id})`,
+        `Mail sent to ${maskEmail(message.to)}: ${message.subject} (id: ${data?.id})`,
       );
       return { delivered: true };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Mail to ${message.to} failed: ${detail}`);
+      this.logger.error(`Mail to ${maskEmail(message.to)} failed: ${detail}`);
       this.logger.warn(`[mail-undelivered] ${describeUndelivered(message)}`);
       return { delivered: false };
     }
@@ -265,8 +339,9 @@ export class MailService {
     brand: MailBrand;
     token: string;
     expiresAt: Date;
-  }): Promise<{ delivered: boolean }> {
+  }): Promise<{ delivered: boolean; reason?: string }> {
     const url = inviteUrlFor(this.appUrl, params.token);
+    if (!url) return this.refuseUnlinked(params.to, 'invite');
     const expiry = params.expiresAt.toUTCString();
 
     return this.send({
@@ -304,7 +379,8 @@ export class MailService {
     brand: MailBrand;
     plan: string;
     trialEndsAt?: Date | null;
-  }): Promise<{ delivered: boolean }> {
+  }): Promise<{ delivered: boolean; reason?: string }> {
+    if (!this.appUrl) return this.refuseUnlinked(params.to, 'welcome');
     const loginUrl = `${this.appUrl}/login?tenant=${params.tenantSlug}`;
     const trial = params.trialEndsAt
       ? `Trial ends: ${params.trialEndsAt.toDateString()}`
@@ -356,7 +432,8 @@ export class MailService {
    * URL it emailed (H3's recovery path) instead of assembling a second one
    * that could drift from this.
    */
-  signupInviteUrl(token: string): string {
+  signupInviteUrl(token: string): string | null {
+    if (!this.appUrl) return null;
     return `${this.appUrl}/onboarding?token=${encodeURIComponent(token)}`;
   }
 
@@ -370,8 +447,9 @@ export class MailService {
     to: string;
     token: string;
     expiresAt: Date;
-  }): Promise<{ delivered: boolean }> {
+  }): Promise<{ delivered: boolean; reason?: string }> {
     const url = this.signupInviteUrl(params.token);
+    if (!url) return this.refuseUnlinked(params.to, 'signup invite');
     const expiry = params.expiresAt.toUTCString();
 
     // The one genuinely unbranded email in the product: the recipient has no
@@ -408,7 +486,8 @@ export class MailService {
     brand: MailBrand;
     token: string;
     expiresAt: Date;
-  }): Promise<{ delivered: boolean }> {
+  }): Promise<{ delivered: boolean; reason?: string }> {
+    if (!this.appUrl) return this.refuseUnlinked(params.to, 'password reset');
     const url = `${this.appUrl}/reset-password?token=${params.token}`;
     const expiry = params.expiresAt.toUTCString();
     // "Reset your <firm> password" when the firm is known; a bare "Reset your

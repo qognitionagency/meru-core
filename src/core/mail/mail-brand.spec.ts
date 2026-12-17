@@ -253,16 +253,15 @@ describe('mail branding', () => {
       expect(`${message.text} ${message.html}`).not.toMatch(/\/signup\?/);
     });
 
-    it('never falls back to a hostname that does not resolve', async () => {
-      // `app.meru.com` is NXDOMAIN (workspace CLAUDE.md §4) and was the
-      // hardcoded APP_URL default. An unset variable must not silently become
-      // a link a customer clicks and cannot reach.
+    it('never falls back to any hostname when APP_URL is unset', async () => {
+      // `app.meru.com` (NXDOMAIN) and then `app.immistack.com` (production)
+      // were the hard-coded defaults. The second sent dev links to production
+      // (partner-journey simulation, 2026-12-17). Unset now means no link;
+      // `mail-app-url.spec.ts` covers the fail-closed behaviour.
       const config = { get: () => undefined };
       const service = new MailService(config as never);
-      expect(service.appUrl).not.toContain('app.meru.com');
-      expect(service.signupInviteUrl('tok')).toBe(
-        'https://app.immistack.com/onboarding?token=tok',
-      );
+      expect(service.appUrl).toBeNull();
+      expect(service.signupInviteUrl('tok')).toBeNull();
     });
   });
 });

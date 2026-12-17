@@ -142,6 +142,17 @@ services:
       # Off = the crons below are the single scheduler. See DESIGN above.
       - key: INTERNAL_SCHEDULER
         value: "off"
+      # Base URL of every emailed link (src/core/mail/mail.service.ts). No value
+      # here on purpose: it differs per environment, and unset means NO links
+      # and NO mail (invites, resets, welcome) rather than a link to the wrong
+      # app. `sync: false` = Render asks for the value when the blueprint is
+      # first applied and never overwrites it on a later sync. Set it in the
+      # dashboard to the app address for THIS environment.
+      # [UNVERIFIED: whether a sync:false key left without a value on an
+      # EXISTING service shadows an APP_URL already set in `meru-secrets`.
+      # Check the service's Environment tab after the next blueprint sync.]
+      - key: APP_URL
+        sync: false
 
   # --- scope=fast: queue drain, notification dispatch, SLA watchdog, alert rules.
   # Every minute. Reaches the API over Render's private network, so no public

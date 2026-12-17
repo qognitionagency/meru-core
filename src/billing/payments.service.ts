@@ -35,6 +35,7 @@ import {
   readAttributePath,
   stageBindingOf,
 } from '../tenant/services/pack-stage-binding';
+import { toCsv } from '../common/csv';
 
 /** The caller as the controller passes it: JWT roles, plus the impersonation marker. */
 type PaymentActor = Actor & { impersonatedBy?: UserPayload['impersonatedBy'] };
@@ -341,6 +342,104 @@ export class PaymentsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 25;
 
+    const [items, total] = await (
+      await this.ledgerQuery(tenantId, query, forceClientId)
+    )
+      .orderBy('p."createdAt"', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+
+    return { items: items.map((p) => this.present(p)), total, page, limit };
+  }
+
+  /**
+   * `GET /payments/export`: the same ledger as `list`, same filters and the
+   * same forced client scope, as CSV. One row per charge; **no total row**,
+   * because inbound and outbound are never summed (CLAUDE.md §5.4b) and a
+   * client's file has inbound rows only.
+   *
+   * Capped at 10,000 rows; `truncated` says the cap was hit (the count query
+   * ignores `take`). Audited as an export, strictly, BEFORE the file is
+   * produced: an export that cannot be recorded is refused (503), because
+   * the file leaves the building and the audit row is the only trace.
+   *
+   * Tenant scope: `ledgerQuery` (explicit `p."tenantId"` plus RLS on the
+   * connection); a client is forced to their own id and inbound.
+   */
+  async exportCsv(
+    tenantId: string,
+    query: ListPaymentsQueryDto,
+    forceClientId: string | null,
+    actor: { id: string; email?: string },
+  ): Promise<{ csv: string; rows: number; truncated: boolean }> {
+    const MAX_ROWS = 10_000;
+    const [items, total] = await (
+      await this.ledgerQuery(tenantId, query, forceClientId)
+    )
+      .orderBy('p."createdAt"', 'DESC')
+      .take(MAX_ROWS)
+      .getManyAndCount();
+    const truncated = total > items.length;
+
+    try {
+      await this.audit.logEvent({
+        tenantId,
+        userId: actor.id,
+        userEmail: actor.email,
+        action: AuditAction.EXPORT,
+        severity: AuditSeverity.INFO,
+        entityType: 'payment',
+        entityId: 'ledger',
+        description:
+          `Payment ledger exported as CSV: ${items.length} row(s)` +
+          (truncated ? ` of ${total} (capped)` : ''),
+        context: {
+          event: 'payments.exported',
+          scope: forceClientId ? 'own' : 'tenant',
+          rows: items.length,
+          total,
+          truncated,
+          filters: {
+            direction: forceClientId ? PaymentDirection.INBOUND : query.direction ?? null,
+            status: query.status ?? null,
+            clientId: forceClientId ?? query.clientId ?? null,
+            entityId: query.entityId ?? null,
+          },
+        },
+      });
+    } catch (err) {
+      this.logger.error(
+        `Payment ledger export could not be audited (tenant ${tenantId}); refused: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException('Audit log unavailable — export refused');
+    }
+
+    const headers = [
+      'id', 'direction', 'status', 'currency', 'amountMinor', 'description',
+      'reference', 'payee', 'clientId', 'entityId', 'feeKind', 'feeKey',
+      'atStep', 'dueDate', 'paidAt', 'createdAt',
+    ];
+    const rows = items.map((p) => [
+      p.id, p.direction, p.status, p.currency, Number(p.amountMinor), p.description,
+      p.reference, p.payee, p.clientId, p.entityId, p.feeKind, p.feeKey,
+      p.atStep, p.dueDate, p.paidAt, p.createdAt,
+    ]);
+    return { csv: toCsv(headers, rows), rows: items.length, truncated };
+  }
+
+  /**
+   * The ledger's filtered query, shared by `list` and `exportCsv` so the two
+   * can never scope differently. Tenant scope: explicit `p."tenantId"` plus
+   * RLS on the connection; `forceClientId` (a client caller) confines it to
+   * their own rows and inbound only.
+   */
+  private async ledgerQuery(
+    tenantId: string,
+    query: ListPaymentsQueryDto,
+    forceClientId: string | null,
+  ): Promise<SelectQueryBuilder<Payment>> {
     // Tenant scope: explicit `p."tenantId"` here plus RLS on the connection.
     const qb = this.paymentRepo
       .createQueryBuilder('p')
@@ -362,13 +461,7 @@ export class PaymentsService {
     if (query.entityId)
       qb.andWhere('p."entityId" = :entityId', { entityId: query.entityId });
 
-    const [items, total] = await qb
-      .orderBy('p."createdAt"', 'DESC')
-      .skip((page - 1) * limit)
-      .take(limit)
-      .getManyAndCount();
-
-    return { items: items.map((p) => this.present(p)), total, page, limit };
+    return qb;
   }
 
   /**

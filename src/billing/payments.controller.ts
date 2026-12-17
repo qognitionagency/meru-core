@@ -9,8 +9,10 @@ import {
   Put,
   Query,
   Request,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { AuthGuard } from '@nestjs/passport';
 import {
   ApiBearerAuth,
@@ -112,6 +114,42 @@ export class PaymentsController {
       this.clientScope(req),
     );
     return paginated(items, total, page, limit);
+  }
+
+  @Get('export')
+  @ApiOperation({
+    summary: "The caller's payment ledger as CSV",
+    description:
+      'Same filters and the same scoping as `GET /payments`: staff export the ' +
+      "firm's rows (both directions, as separate rows); a client-role caller " +
+      'is forced to their own inbound rows. One row per charge, amounts in ' +
+      'integer minor units, and no total row: inbound and outbound are never ' +
+      'summed. Capped at 10,000 rows; `X-Export-Truncated: true` says the cap ' +
+      'was hit and the file is a prefix. `X-Export-Rows` gives the row count. ' +
+      'Audited as an export (`context.event: payments.exported`) before the ' +
+      'file is produced; 503 if that row cannot be written.',
+  })
+  @ApiResponse({ status: 200, description: 'CSV document' })
+  @ApiResponse({ status: 503, description: 'The export could not be audited; no file' })
+  async exportLedger(
+    @Request() req: AuthenticatedRequest,
+    @Res() res: Response,
+    @Query() query: ListPaymentsQueryDto,
+  ) {
+    const { csv, rows, truncated } = await this.paymentsService.exportCsv(
+      req.user.tenantId,
+      query,
+      this.clientScope(req),
+      { id: req.user.id, email: req.user.email },
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="payments-${new Date().toISOString().slice(0, 10)}.csv"`,
+    );
+    res.setHeader('X-Export-Rows', String(rows));
+    if (truncated) res.setHeader('X-Export-Truncated', 'true');
+    res.send(csv);
   }
 
   @Get('plans')

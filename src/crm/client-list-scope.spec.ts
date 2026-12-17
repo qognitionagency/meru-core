@@ -58,7 +58,7 @@ describe('client list scope fails closed', () => {
       {} as any,
       {} as any,
       // dataSource — list scoping never opens a transaction.
-      {} as any,
+      {} as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
 
     return { service, conditions };

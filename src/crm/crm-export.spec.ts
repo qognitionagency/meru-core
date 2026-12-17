@@ -85,7 +85,7 @@ describe('CrmService.exportEntitiesCsv — export has its own cap, independent o
       {} as any, // packs
       {} as any, // evaluator
       // dataSource — export never opens a transaction, so nothing reaches it.
-      {} as any,
+      {} as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
     return { service, getTake };
   }

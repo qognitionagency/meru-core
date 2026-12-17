@@ -49,6 +49,12 @@ import type { Response } from 'express';
 import { Actor, hasTenantWideReach } from '../common/access';
 import { ProfileSectionService } from './profile/profile-section.service';
 import { CaseAgingService } from './aging/case-aging.service';
+import { VacService } from './vac.service';
+import { SelfReportVacDto } from './dto/self-report-vac.dto';
+import { VerifyVacDto } from './dto/verify-vac.dto';
+import { DismissVacAlertDto } from './dto/dismiss-vac-alert.dto';
+import { RecordCardAuthorityDto } from './dto/record-card-authority.dto';
+import { RevokeCardAuthorityDto } from './dto/revoke-card-authority.dto';
 
 @Controller('crm')
 @ApiTags('crm')
@@ -61,6 +67,7 @@ export class CrmController {
     private readonly packRules: PackRuleService,
     private readonly profile: ProfileSectionService,
     private readonly aging: CaseAgingService,
+    private readonly vac: VacService,
   ) {}
 
   /**
@@ -161,6 +168,7 @@ export class CrmController {
         internal: dto.internal,
       },
       this.actorFrom(user),
+      (req as AuthenticatedRequest).tenantVertical ?? null,
     );
   }
 
@@ -251,6 +259,8 @@ export class CrmController {
       // sets, so a malformed set is refused on create as well as on PATCH.
       // PolicyGuard has already resolved it.
       (req as AuthenticatedRequest).tenantVertical ?? null,
+      // For the audit row (simulation finding 5). Server-derived from the JWT.
+      this.actorFrom(user),
     );
   }
 
@@ -741,5 +751,188 @@ export class CrmController {
       toId,
     );
     return { removed: true };
+  }
+
+  // ==================== VAC — ADR 0026 ====================
+  //
+  // Government-charge (VAC) money integrity: client self-report, staff
+  // verify, reconciliation-alert dismissal, and the card-authority record.
+  // Extends ADR 0008; see `docs/adr/0026-vac-card-authority-and-self-report.md`.
+
+  @Post('entities/:id/vac/self-report')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.CLIENT)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Client self-report: "I have paid the government charge"',
+    description:
+      'ADR 0026 §2 D1. **`@Roles(PlatformRole.CLIENT)` — a firm_admin/staff ' +
+      'token gets 403 before this handler runs.** A staff attestation must ' +
+      'never be recorded as a client one; staff use `POST .../vac/verify`.\n\n' +
+      'Writes `vacStatus: "evidence_pending"` unless the record is already ' +
+      '`"verified"` — a client can never un-verify. Records ' +
+      '`vacEvidenceSubmission` and opens a staff task on the case\'s own ' +
+      'assignee, or the tenant\'s oldest active `firm_admin` when the case ' +
+      'is unassigned; if neither exists, no task is created and the write ' +
+      'still succeeds regardless. `staffNotified` in the response is `true` ' +
+      'iff a task was created — render "your firm has been notified" only then.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 201, description: 'Self-report recorded' })
+  @ApiResponse({ status: 403, description: 'Not a client token' })
+  @ApiResponse({
+    status: 404,
+    description: 'No such record here, not yours, or the evidence document is not eligible',
+  })
+  async selfReportVac(
+    @Request() req: ExpressRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SelfReportVacDto,
+  ) {
+    const user = req.user as UserPayload;
+    return this.vac.selfReport(
+      user.tenantId,
+      id,
+      this.actorFrom(user),
+      dto,
+      (req as AuthenticatedRequest).tenantVertical ?? null,
+    );
+  }
+
+  @Post('entities/:id/vac/verify')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.FIRM_ADMIN, PlatformRole.STAFF)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Staff verify: confirm the government-charge evidence',
+    description:
+      'ADR 0026 §2 D2. Sets `vacStatus: "verified"` with the full ' +
+      '`vacVerification` object. Requires `evidenceKind` and EITHER ' +
+      '`evidenceDocumentId` OR `trn` — neither supplied is a 400; both ' +
+      'supplied is accepted (both are stored). No `force` flag: re-verifying ' +
+      'an already-`verified` record is a legitimate correction (a staff ' +
+      'member fixing a wrong TRN), not refused — it is idempotent-overwrite, ' +
+      'and the before-state in the audit entry is what makes the correction traceable.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 201, description: 'Verification recorded' })
+  @ApiResponse({ status: 400, description: 'Neither evidenceDocumentId nor trn supplied' })
+  @ApiResponse({ status: 404, description: 'No such record on this tenant' })
+  async verifyVac(
+    @Request() req: ExpressRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VerifyVacDto,
+  ) {
+    const user = req.user as UserPayload;
+    return this.vac.verify(
+      user.tenantId,
+      id,
+      this.actorFrom(user),
+      dto,
+      (req as AuthenticatedRequest).tenantVertical ?? null,
+    );
+  }
+
+  @Post('entities/:id/vac/alerts/dismiss')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.FIRM_ADMIN, PlatformRole.STAFF)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Dismiss the VAC reconciliation alert, with a reason',
+    description:
+      'ADR 0026 §2 D3 / ADR 0008 §2 D2. Appends to `vacAlertDismissals[]` ' +
+      '(never rewritten) and writes its own audit entry directly — this does ' +
+      'NOT go through `CommentService`, which writes no audit entry at all. ' +
+      '`reason` must be at least 20 characters. The audit entry is WARNING, ' +
+      'not INFO, when the case is still at or beyond lodgement after this ' +
+      'dismissal — a dismissed-but-still-unpaid matter is the most damaging ' +
+      'state this product can create.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 201, description: 'Dismissal recorded' })
+  @ApiResponse({ status: 400, description: 'reason is under 20 characters' })
+  @ApiResponse({ status: 404, description: 'No such record on this tenant' })
+  async dismissVacAlert(
+    @Request() req: ExpressRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: DismissVacAlertDto,
+  ) {
+    const user = req.user as UserPayload;
+    return this.vac.dismissAlert(
+      user.tenantId,
+      id,
+      this.actorFrom(user),
+      dto,
+      (req as AuthenticatedRequest).tenantVertical ?? null,
+    );
+  }
+
+  @Post('entities/:id/vac/card-authority')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.FIRM_ADMIN, PlatformRole.STAFF)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Record a card authority — never a card number',
+    description:
+      'ADR 0026 §3 (ADR 0008 D3, unchanged). `last4` is exactly four digits ' +
+      'and `brand` is an enum — a pasted PAN is rejected by shape before the ' +
+      'PAN guard is even consulted. `purpose` IS scanned by the PAN guard ' +
+      '(D4): under the pack\'s `compliance.cardDataGuard.mode: "block"`, a ' +
+      'PAN-shaped candidate in `purpose` is refused with **422** and NOTHING ' +
+      'is written or audited. Refuses with **409** if no acceptance record ' +
+      "with `subject: 'vac_card_authority'` and a matching `documentSha256` " +
+      'exists on this record — record the client\'s acceptance first.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 201, description: 'Card authority recorded' })
+  @ApiResponse({ status: 404, description: 'No such record on this tenant' })
+  @ApiResponse({ status: 409, description: 'No matching acceptance record' })
+  @ApiResponse({ status: 422, description: 'A card-number-like sequence was detected in purpose' })
+  async recordVacCardAuthority(
+    @Request() req: ExpressRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RecordCardAuthorityDto,
+  ) {
+    const user = req.user as UserPayload;
+    return this.vac.recordCardAuthority(
+      user.tenantId,
+      id,
+      this.actorFrom(user),
+      dto,
+      (req as AuthenticatedRequest).tenantVertical ?? null,
+    );
+  }
+
+  @Post('entities/:id/vac/card-authority/revoke')
+  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @Roles(PlatformRole.FIRM_ADMIN, PlatformRole.STAFF)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Revoke a card authority',
+    description:
+      'ADR 0026 §3. Sets `revokedAt`/`revokedBy`/`revocationReason` — the ' +
+      'authority object is NOT deleted; a revoked authority is evidence the ' +
+      'firm acted correctly. Refuses with **409** if already revoked or if ' +
+      'none is recorded. `reason` IS scanned by the PAN guard (D4), same ' +
+      '422/audit-skip behaviour as `purpose` above.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 201, description: 'Revocation recorded' })
+  @ApiResponse({ status: 404, description: 'No such record on this tenant' })
+  @ApiResponse({ status: 409, description: 'Already revoked, or none recorded' })
+  @ApiResponse({ status: 422, description: 'A card-number-like sequence was detected in reason' })
+  async revokeVacCardAuthority(
+    @Request() req: ExpressRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RevokeCardAuthorityDto,
+  ) {
+    const user = req.user as UserPayload;
+    return this.vac.revokeCardAuthority(
+      user.tenantId,
+      id,
+      this.actorFrom(user),
+      dto,
+      (req as AuthenticatedRequest).tenantVertical ?? null,
+    );
   }
 }

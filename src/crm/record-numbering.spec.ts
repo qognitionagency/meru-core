@@ -148,7 +148,7 @@ function buildService(db: FakeCounterDb, rows: Record<string, any>[] = []) {
     new CrmAccessService(),
     {} as any,
     {} as any,
-    dataSource as any,
+    dataSource as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
   );
   return { service, entityRepo, dataSource, rows };
 }
@@ -330,7 +330,7 @@ describe('CrmService.convertEntity — numbering (ADR 0010 §2.4)', () => {
       new CrmAccessService(),
       {} as any,
       {} as any,
-      dataSource as any,
+      dataSource as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
     return { service, dataSource };
   };

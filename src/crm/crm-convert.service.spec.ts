@@ -69,7 +69,7 @@ describe('CrmService.convertEntity', () => {
       new CrmAccessService(),
       {} as any,
       {} as any,
-      fakeDataSource(entityRepo) as any,
+      fakeDataSource(entityRepo) as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
     return { service, saved, entityRepo, searchService };
   };

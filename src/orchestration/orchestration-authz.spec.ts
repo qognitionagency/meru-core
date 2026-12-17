@@ -89,7 +89,7 @@ describe('OrchestrationService authorisation', () => {
       {} as any,
       {} as any,
       // dataSource — these tests only read, so no transaction is opened.
-      {} as any,
+      {} as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
     const search = searchOverride ?? { search: jest.fn().mockResolvedValue([]) };
     const aiService = {

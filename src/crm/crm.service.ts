@@ -24,12 +24,27 @@ import { CrmAccessService } from './crm-access.service';
 import { Actor } from '../common/access';
 import { VerticalPackService } from '../tenant/services/vertical-pack.service';
 import { RuleEvaluatorService } from '../rules/rule-evaluator.service';
+import {
+  PackEntityTypeFields,
+  RouteOwnedField,
+  routeOwnedFields,
+  routeOwnedRefusal,
+  routeOwnedViolationOnCreate,
+  withRouteOwnedDefaults,
+  withRouteOwnedFrom,
+} from './pack-field-locks';
 import { SUBJECT_TYPES, claimRecordNumber, seriesFor } from './record-identity';
+import { AuditService } from '../audit/audit.service';
+import { AuditAction, AuditSeverity } from '../audit/entities/audit-log.entity';
 import {
   assertDeclaredSetsValid,
   PackEntityTypeDeclaration,
 } from './profile/profile-section.service';
 import { STAGE_HISTORY_LIMIT, StageHistoryEntry } from './aging/case-aging.service';
+import {
+  PaymentGateService,
+  type PaymentGateOverrideRecord,
+} from '../billing/payment-gate.service';
 
 /**
  * Statuses that mean the record is finished. Transitioning *into* one of these
@@ -114,7 +129,35 @@ export class CrmService {
     // `CrmModule`'s imports. Last in the list so the existing positional
     // arguments every spec passes keep their meaning.
     private readonly dataSource: DataSource,
+    // ADR 0030 — the payment gate on the PATCH stage write. Appended last,
+    // per the note above, so existing positional spec arguments keep their
+    // meaning.
+    private readonly paymentGate: PaymentGateService,
+    // Simulation finding 5: create and convert wrote no audit row. Appended
+    // last, per the notes above.
+    private readonly audit: AuditService,
   ) {}
+
+  /**
+   * One audit row for a committed CRM write, best-effort (the same posture as
+   * the VAC outcome rows): the write has already committed, so a failed audit
+   * write is logged as an error rather than turned into a failed request a
+   * caller would retry into a duplicate. Ids and types only, no personal data.
+   *
+   * Tenant scope: written under the caller's own `tenantId`; `audit_logs` is
+   * tenant-scoped under RLS.
+   */
+  private async auditWrite(row: Parameters<AuditService['logEvent']>[0]): Promise<void> {
+    try {
+      await this.audit.logEvent(row);
+    } catch (err) {
+      this.logger.error(
+        `Audit row failed for ${row.entityType} ${row.entityId} (${String(
+          row.context?.event ?? row.action,
+        )}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
 
   /**
    * Refuse a change to a field the pack has declared immutable.
@@ -143,16 +186,19 @@ export class CrmService {
     entity: UniversalEntity,
     updates: { verticalAttributes?: Record<string, unknown> },
     vertical: string | null,
+    /**
+     * The pack's `entityTypes` section when the caller has already read it
+     * (`updateEntity` does, once per request); read here otherwise.
+     */
+    preRead?: PackEntityTypeFields[] | null,
   ): Promise<void> {
     const incoming = updates.verticalAttributes;
     if (!incoming || Object.keys(incoming).length === 0) return;
 
-    const entityTypes = await this.packs.section<
-      Array<{
-        type: string;
-        fields?: Array<{ key: string; label?: string; lockedWhen?: unknown }>;
-      }>
-    >(vertical, 'entityTypes');
+    const entityTypes =
+      preRead !== undefined
+        ? preRead
+        : await this.packs.section<PackEntityTypeFields[]>(vertical, 'entityTypes');
     if (!entityTypes?.length) return;
 
     const forType = entityTypes.find((e) => e.type === entity.type);
@@ -182,10 +228,15 @@ export class CrmService {
       }
 
       if (this.evaluator.matches(field.lockedWhen, data)) {
+        // `lockedWhen: true` is an unconditional lock: the pack reserves the
+        // key for a dedicated route (the VAC keys, ADR 0026), so the refusal
+        // says where the write belongs rather than naming a stage.
         throw new ConflictException(
-          `${field.label ?? field.key} cannot be changed on this record any ` +
-            `more. The pack locks it at this stage, and the value on file is ` +
-            `what the parties agreed to.`,
+          field.lockedWhen === true
+            ? routeOwnedRefusal(field.label ?? field.key)
+            : `${field.label ?? field.key} cannot be changed on this record any ` +
+                `more. The pack locks it at this stage, and the value on file is ` +
+                `what the parties agreed to.`,
         );
       }
     }
@@ -204,13 +255,18 @@ export class CrmService {
     type: EntityType,
     incoming: Record<string, unknown> | undefined,
     vertical: string | null,
+    /** As `assertNoLockedFieldChanged`'s: the section, when already read. */
+    preRead?: PackEntityTypeDeclaration[] | null,
   ): Promise<void> {
     if (!incoming || Object.keys(incoming).length === 0) return;
 
-    const entityTypes = await this.packs.section<PackEntityTypeDeclaration[]>(
-      vertical,
-      'entityTypes',
-    );
+    const entityTypes =
+      preRead !== undefined
+        ? preRead
+        : await this.packs.section<PackEntityTypeDeclaration[]>(
+            vertical,
+            'entityTypes',
+          );
     const declaration = (entityTypes ?? []).find((e) => e.type === type);
     if (!declaration) return;
 
@@ -275,10 +331,52 @@ export class CrmService {
      * consulted and no set shape is enforced.
      */
     vertical?: string | null,
+    /**
+     * Who is creating it, for the audit row. Absent on the public intake path,
+     * which has no authenticated user: that row says `unauthenticated`.
+     */
+    actor?: Actor | null,
   ): Promise<UniversalEntity> {
     this.logger.log(`Creating entity for tenant: ${tenantId}`, {
       entityType: dto.type,
     });
+
+    // Owen's re-gate, item 2, amended by the coordinator's item 4
+    // (2026-12-17): a record may be BORN carrying a key the pack reserves for
+    // a dedicated route (`lockedWhen: true` — on the immigration `case`, the
+    // VAC keys) only at the value the pack declares as that field's
+    // `default`; any other value is a 409 with the PATCH wording. Otherwise
+    // `vacStatus: 'verified'` with no evidence and no audit row is one POST
+    // away. A declared default the caller left out is applied (FR-6.4: a
+    // matter starts `unpaid`). GRC types declare no such field and are
+    // untouched. Before the `try`, so the refusal is not rewrapped as a 400
+    // below, and before anything is written.
+    //
+    // Only with a vertical, as before: without one no pack can be consulted
+    // (lead intake), and the section is read ONCE and shared with the
+    // profile-set check below. Reads only the caller's pack section (the
+    // vertical PolicyGuard resolved; tenant pin through the ambient
+    // TenantContext) — no tenant data.
+    const entityTypes = vertical
+      ? await this.packs.section<
+          PackEntityTypeFields[] & PackEntityTypeDeclaration[]
+        >(vertical, 'entityTypes')
+      : undefined;
+    const routeOwned = routeOwnedFields(entityTypes, dto.type);
+    if (routeOwned.length) {
+      const refused = routeOwnedViolationOnCreate(
+        routeOwned,
+        dto.verticalAttributes,
+      );
+      if (refused) throw new ConflictException(routeOwnedRefusal(refused.label));
+      dto = {
+        ...dto,
+        verticalAttributes: withRouteOwnedDefaults(
+          routeOwned,
+          dto.verticalAttributes,
+        ),
+      };
+    }
 
     try {
       const settings = await this.tenantSettingsService.getSettings(tenantId);
@@ -311,6 +409,7 @@ export class CrmService {
         dto.type,
         dto.verticalAttributes,
         vertical ?? null,
+        entityTypes,
       );
 
       if (dto.email) {
@@ -405,6 +504,22 @@ export class CrmService {
 
       this.searchService.indexEntityData(savedEntity).catch((err) => {
         this.logger.error('Failed to index entity:', err);
+      });
+
+      await this.auditWrite({
+        tenantId,
+        userId: actor?.id ?? 'unauthenticated',
+        action: AuditAction.CREATE,
+        entityType: savedEntity.type,
+        entityId: savedEntity.id,
+        severity: AuditSeverity.INFO,
+        description: `Created ${savedEntity.type}`,
+        afterState: {
+          type: savedEntity.type,
+          status: savedEntity.status ?? null,
+          recordNumber: savedEntity.recordNumber ?? null,
+        },
+        context: { event: 'crm.entity.created' },
       });
 
       return savedEntity;
@@ -668,7 +783,13 @@ export class CrmService {
      * could reassign their own case or mark it lodged.
      */
     actor: Actor,
-    updates: Partial<UniversalEntity>,
+    /**
+     * `paymentGateOverride` (ADR 0030 D5) is a request field, not a column:
+     * it is taken off here and never merged or stored.
+     */
+    updates: Partial<UniversalEntity> & {
+      paymentGateOverride?: { reason: string } | null;
+    },
     /**
      * The caller's vertical, which selects the pack whose `relationships[]`
      * declare what blocks completion. Optional so existing callers keep
@@ -677,6 +798,9 @@ export class CrmService {
      */
     vertical?: string | null,
   ): Promise<UniversalEntity> {
+    const { paymentGateOverride, ...fields } = updates;
+    updates = fields;
+
     const entity = await this.entityRepo.findOne({
       where: { id, tenantId },
     });
@@ -713,19 +837,90 @@ export class CrmService {
       );
     }
 
+    // The pack's `entityTypes` section, read ONCE for this request and
+    // shared by the field lock, the profile-set check and the route-owned
+    // preservation at save time below.
+    const entityTypes = await this.packs.section<
+      PackEntityTypeFields[] & PackEntityTypeDeclaration[]
+    >(vertical ?? null, 'entityTypes');
+    const routeOwned = routeOwnedFields(entityTypes, entity.type);
+
     // Before anything is applied: a field the pack has frozen at this stage
     // may not move. Checked against the record as it stands, not as it would
     // stand after the merge.
-    await this.assertNoLockedFieldChanged(entity, updates, vertical ?? null);
+    await this.assertNoLockedFieldChanged(
+      entity,
+      updates,
+      vertical ?? null,
+      entityTypes,
+    );
 
     // …and a declared repeating set must arrive in the declared shape.
     await this.assertProfileSetsValid(
       entity.type,
       updates.verticalAttributes,
       vertical ?? null,
+      entityTypes,
     );
 
+    // ADR 0030 D5: who may send an override is decided before anything
+    // else, so the answer does not depend on whether the gate would block.
+    if (paymentGateOverride) {
+      this.paymentGate.assertOverrideAllowed(actor, paymentGateOverride);
+    }
+
     const { verticalAttributes, ...rest } = updates;
+
+    // Merged BEFORE anything is assigned, so the payment gate can compare the
+    // stage as stored with the stage as it would be.
+    const merged = verticalAttributes
+      ? deepMerge(entity.verticalAttributes ?? {}, verticalAttributes)
+      : null;
+
+    // The payment gate (ADR 0030) — the same function the workflow
+    // transition asks. Only when the pack binds this entity type's stage
+    // (never for GRC: `bindingFor` answers null and no `payments` row is
+    // read), only when the stored stage was a non-empty string, and only when
+    // it changes — a departure, backwards and clearing included. Moving INTO
+    // a stage is never gated. Client ids come from the stored record before
+    // and after the merge, never from the request body alone.
+    //
+    // Tenant scope: the record was loaded by `{ id, tenantId }` and passed
+    // `access.assert(…,'write')` above; every gate read names `tenantId` and
+    // runs under RLS (PaymentGateService).
+    let gateOverride: PaymentGateOverrideRecord | null = null;
+    if (merged) {
+      const binding = await this.paymentGate.bindingFor(
+        vertical ?? null,
+        entity.type,
+      );
+      if (binding) {
+        const from = PaymentGateService.readAttribute(
+          entity.verticalAttributes,
+          binding.stageAttribute,
+        );
+        const to = PaymentGateService.readAttribute(merged, binding.stageAttribute);
+        if (typeof from === 'string' && from !== '' && to !== from) {
+          const clientOf = (attrs: unknown) =>
+            binding.clientAttribute
+              ? [PaymentGateService.readAttribute(attrs, binding.clientAttribute)]
+              : [];
+          gateOverride = await this.paymentGate.assertMayLeaveStage({
+            tenantId,
+            vertical: vertical ?? null,
+            path: 'patch',
+            record: { id: entity.id, type: entity.type },
+            fromStage: from,
+            toStage: typeof to === 'string' ? to : null,
+            clientRefsBefore: clientOf(entity.verticalAttributes),
+            clientRefsAfter: clientOf(merged),
+            actor,
+            override: paymentGateOverride ?? null,
+          });
+        }
+      }
+    }
+
     Object.assign(entity, rest);
 
     // Normalised on write, matching `createEntity` and the backfill migration,
@@ -745,22 +940,87 @@ export class CrmService {
     // person's name. Documenting a shallow merge was the alternative, but a
     // PATCH that silently deletes data the caller never mentioned is a trap
     // whichever way it is written down.
-    if (verticalAttributes) {
-      const merged = deepMerge(
-        entity.verticalAttributes ?? {},
-        verticalAttributes,
-      );
+    if (merged) {
       // Compared BEFORE the assignment, because it reads the old value off the
       // entity — FR-5.10.
       CrmService.recordStageChange(entity, merged, actor?.id ?? null);
       entity.verticalAttributes = merged;
     }
 
-    const updated = await this.entityRepo.save(entity);
+    // ADR 0030 D5 / Owen's FIX item 6: an override's CRITICAL "overridden"
+    // row is written only once the save has landed; a failed save records
+    // not_applied instead, so the log never states a change that did not
+    // happen. Tenant scope of both rows: the record's own `tenantId`.
+    let updated: UniversalEntity;
+    try {
+      updated = await this.persistPreservingRouteOwned(
+        entity,
+        actor,
+        routeOwned,
+      );
+    } catch (err) {
+      await gateOverride?.notApplied(err);
+      throw err;
+    }
+    await gateOverride?.applied();
 
     this.logger.log(`Entity updated: ${id}`);
 
     return updated;
+  }
+
+  /**
+   * Owen's re-gate, item 1 — save a PATCH without writing route-owned keys
+   * back from a stale read.
+   *
+   * `updateEntity` reads the record, then runs its checks — pack reads, the
+   * relations gate, the payment gate — before it saves. A VAC write that
+   * commits in that window (VacService, under its own row lock) used to be
+   * undone by this save: the PATCH's `verticalAttributes` was computed from
+   * the older copy and replaced the newer one, with no audit row saying so.
+   *
+   * Option chosen: re-read and preserve at save time, NOT lock the row for
+   * the whole PATCH. Locking from the first read would hold `FOR UPDATE`
+   * across every check, and those checks use OTHER connections (the payment
+   * gate's ledger reads, the relations gate, pack reads) — on a `max: 1`
+   * serverless pool that is a self-deadlock, and on any pool it lengthens
+   * every PATCH's lock. Here the lock is held for exactly one indexed read
+   * and the save, on the transaction's own connection, and only for an
+   * entity type whose pack declares a route-owned key: every GRC record, and
+   * any type with none, takes the original single `save` and pays nothing.
+   *
+   * The PATCH cannot change a route-owned key itself (refused above), so
+   * copying them from the locked row loses nothing the caller asked for.
+   * Keys the pack does NOT reserve keep last-writer-wins, as before.
+   *
+   * Tenant scope: the locked read filters `{ id, tenantId }` with the
+   * caller's JWT tenant, on a transaction connection `applyRlsToDataSource`
+   * has bound to the same tenant (FORCE RLS as `meru_app`); access is
+   * re-asserted on the locked row.
+   */
+  private async persistPreservingRouteOwned(
+    entity: UniversalEntity,
+    actor: Actor,
+    routeOwned: RouteOwnedField[],
+  ): Promise<UniversalEntity> {
+    if (!routeOwned.length) return this.entityRepo.save(entity);
+
+    return this.entityRepo.manager.transaction(async (em) => {
+      const repo = em.getRepository(UniversalEntity);
+      const locked = await repo.findOne({
+        where: { id: entity.id, tenantId: entity.tenantId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) throw new NotFoundException('Entity not found');
+      this.access.assert(locked, actor, 'write');
+
+      entity.verticalAttributes = withRouteOwnedFrom(
+        routeOwned,
+        (entity.verticalAttributes as Record<string, unknown>) ?? {},
+        locked.verticalAttributes as Record<string, unknown> | undefined,
+      );
+      return repo.save(entity);
+    });
   }
 
   /**
@@ -887,6 +1147,23 @@ export class CrmService {
     // answering to its old type in every filtered list.
     this.searchService.indexEntityData(saved).catch((err) => {
       this.logger.error('Failed to re-index converted entity:', err);
+    });
+
+    await this.auditWrite({
+      tenantId,
+      userId: actor.id,
+      action: AuditAction.UPDATE,
+      entityType: toType,
+      entityId: id,
+      severity: AuditSeverity.INFO,
+      description: `Converted ${fromType} to ${toType}`,
+      beforeState: { type: fromType },
+      afterState: {
+        type: toType,
+        status: saved.status ?? null,
+        recordNumber: saved.recordNumber ?? null,
+      },
+      context: { event: 'crm.entity.converted' },
     });
 
     void vertical;

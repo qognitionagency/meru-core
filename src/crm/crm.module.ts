@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CrmController } from './crm.controller';
 import { CrmService } from './crm.service';
@@ -12,6 +12,7 @@ import { CoreModule } from '../core/core.module';
 import { SearchModule } from '../search/search.module';
 import { DocumentsModule } from '../documents/documents.module';
 import { AuditModule } from '../audit/audit.module';
+import { BillingModule } from '../billing/billing.module';
 import { AcceptanceService } from './acceptance.service';
 import { PackRuleModule } from '../rules/pack-rule.module';
 import { RuleEvaluatorModule } from '../rules/rule-evaluator.module';
@@ -26,6 +27,10 @@ import {
 import { ProfileSectionService } from './profile/profile-section.service';
 import { CaseAgingService } from './aging/case-aging.service';
 import { Notification } from '../notifications/entities/notification.entity';
+import { Document } from '../documents/entities/document.entity';
+import { User } from '../iam/entities/user.entity';
+import { TasksModule } from '../tasks/tasks.module';
+import { VacService } from './vac.service';
 
 // CRM module per CLAUDE.md §2 row 3: polymorphic UniversalEntity.
 // All types (person, organization, case, note, tag, asset) live in one table.
@@ -45,6 +50,13 @@ import { Notification } from '../notifications/entities/notification.entity';
       // FR-5.10 reads delivered messages to answer "days since last client
       // contact". Read-only, and only ever through `CaseAgingService`.
       Notification,
+      // ADR 0026 D1a/D2 — `VacService` validates a client- or staff-supplied
+      // `evidenceDocumentId` directly against this table before writing it
+      // into `vacEvidenceSubmission`/`vacVerification`.
+      Document,
+      // ADR 0026 D1a — the oldest-active-`firm_admin` fallback when a
+      // self-reported case has no assignee.
+      User,
     ]),
     TenantModule,
     // `EntityRelationService` reads the pack's `relationships[]`. TenantModule
@@ -55,6 +67,9 @@ import { Notification } from '../notifications/entities/notification.entity';
     SearchModule,
     DocumentsModule,
     AuditModule,
+    // ADR 0030 — PaymentGateService, for the PATCH stage write.
+    // BillingModule imports nothing from CRM, so this closes no cycle.
+    BillingModule,
     // `GET /crm/entities/:id/rules` — the pack's `rules[]`, evaluated.
     // PackRuleModule, NOT RulesModule: the latter closes an import cycle
     // through Tasks → Documents → Crm. See its header.
@@ -63,6 +78,12 @@ import { Notification } from '../notifications/entities/notification.entity';
     // Same module PackRuleService uses; importing it here rather than
     // reaching through PackRuleModule keeps the dependency explicit.
     RuleEvaluatorModule,
+    // ADR 0026 D1a — `VacService.openSelfReportTask` calls
+    // `TaskService.createTask`, the same method every other task-creating
+    // call site uses. `forwardRef`'d because `AiModule` already forwardRefs
+    // both `CrmModule` and `TasksModule` (ai.module.ts:39,41), so this edge
+    // closes a cycle that already has a `forwardRef` break on its other legs.
+    forwardRef(() => TasksModule),
   ],
   controllers: [
     CrmController,
@@ -86,6 +107,9 @@ import { Notification } from '../notifications/entities/notification.entity';
     ProfileSectionService,
     // FR-5.10 — days in stage, days since last client contact.
     CaseAgingService,
+    // ADR 0026 — the three dedicated VAC write routes + card authority + PAN
+    // guard on this ADR's own two free-text fields.
+    VacService,
   ],
   exports: [CrmService, EntityRelationService, CommentService],
 })

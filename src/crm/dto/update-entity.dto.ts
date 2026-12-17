@@ -7,9 +7,12 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { EntityStatus, EntityType } from '../entities/universal-entity.entity';
+import { PaymentGateOverrideDto } from '../../billing/dto/payment-gate-override.dto';
 
 /**
  * Partial update for a CRM entity.
@@ -97,6 +100,20 @@ export class UpdateEntityDto {
   @IsOptional()
   @IsObject()
   verticalAttributes?: Record<string, any>;
+
+  @ApiPropertyOptional({
+    type: PaymentGateOverrideDto,
+    description:
+      'ADR 0030. Waives the payment gate for a stage change on this PATCH. ' +
+      'firm_admin only (403 MER-AUTH-0009 otherwise, even on a PATCH that ' +
+      'moves no stage). Waives a 409 MER-RES-0006, never a 503. Audited ' +
+      'WARNING (requested) before the save and CRITICAL (overridden) after ' +
+      'it lands, or WARNING (not applied) if it fails; never stored on the record.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => PaymentGateOverrideDto)
+  paymentGateOverride?: PaymentGateOverrideDto;
 }
 
 /** Filters for `GET /crm/entities`. */

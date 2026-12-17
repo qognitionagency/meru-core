@@ -1,4 +1,5 @@
 import { CaseAgingService } from './case-aging.service';
+import { PaymentGateService } from '../../billing/payment-gate.service';
 import { CrmService } from '../crm.service';
 import { CrmAccessService } from '../crm-access.service';
 import {
@@ -226,6 +227,14 @@ describe('CrmService records stage changes (FR-5.10)', () => {
       { section: async () => null } as any,
       {} as any,
       {} as any,
+      // ADR 0030 — the payment gate, over no pack: nothing is gated.
+      new PaymentGateService(
+        {} as any,
+        { forVertical: async () => null } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+      ), { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
     return { service, row };
   }

@@ -225,11 +225,25 @@ describe('CRM authorisation matrix', () => {
       {} as any,
       relations,
       access,
+      // `updateEntity` reads the pack's `entityTypes` once per PATCH (route-
+      // owned keys, Owen's re-gate item 1). No pack — the behaviour this
+      // matrix is written against.
+      { section: async () => null } as any,
       {} as any,
-      {} as any,
-      fakeDataSource(entityRepo) as any,
+      fakeDataSource(entityRepo) as any, undefined as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */,
     );
-    const comments = new CommentService(entityRepo as any, access);
+    // ADR 0026 — `CommentService.add` reads the tenant's card-data-guard mode
+    // before every save. `mode: 'off'` matches a non-immigration tenant with
+    // no pack declaring `compliance.cardDataGuard` at all — the pre-ADR-0026
+    // behaviour this suite is written against.
+    const commentCardDataGuard = {
+      resolve: async () => ({ mode: 'off' as const, redactExtraction: false }),
+    };
+    const comments = new CommentService(
+      entityRepo as any,
+      access,
+      commentCardDataGuard as any,
+    );
     const acceptance = new AcceptanceService(
       entityRepo as any,
       { logEvent: async () => undefined } as any,

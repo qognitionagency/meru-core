@@ -36,6 +36,8 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
       allowedSlug: null,
       allowedVertical: null,
       allowedPlan: null,
+      allowedCountry: null,
+      firmName: null,
       expiresAt: new Date(Date.now() + 60 * 60 * 1000),
       usedAt: null,
       issuedBy: 'platform-admin-1',
@@ -130,7 +132,12 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
     const tenantSignupInviteRepo = {
       create: jest.fn((data: unknown) => data),
       save: opts.inviteRepoSave ?? jest.fn().mockResolvedValue(undefined),
+      // The preview's read-only lookup by digest (ADR 0037, 2026-12-18).
+      findOne: jest.fn(async ({ where }: any) =>
+        opts.invite && opts.invite.tokenHash === where?.tokenHash ? { ...opts.invite } : null,
+      ),
     };
+    (dataSource as any).manager = queryRunner.manager;
 
     const service = new TenantProvisioningService(
       undefined as never, // tenantRepo — unused; queryRunner.manager stands in
@@ -144,6 +151,27 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
     );
 
     return { service, queryRunner, mailService, auditService, tenantSignupInviteRepo };
+  }
+
+  /** Active overlay rows as `config_packs` holds them (`schema.country` marks an overlay). */
+  const overlay = (code: string, vertical: string, country: string, name: string) => ({
+    id: `pack-${code}`,
+    code,
+    name,
+    vertical,
+    version: '2.16.0',
+    isActive: true,
+    schema: { country },
+  });
+  const OVERLAYS = [
+    overlay('au-immigration', 'immigration', 'AU', 'Australia: immigration'),
+    overlay('ca-immigration', 'immigration', 'CA', 'Canada: immigration'),
+    overlay('ae-grc', 'grc', 'AE', 'UAE: banking GRC'),
+  ];
+  function withOverlays(queryRunner: any) {
+    queryRunner.manager.find = jest.fn(async (_e: unknown, opts?: any) =>
+      OVERLAYS.filter((o) => !opts?.where?.vertical || o.vertical === opts.where.vertical),
+    );
   }
 
   const baseDto = {
@@ -429,5 +457,294 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
         }),
       );
     });
+  });
+
+  describe('plan and slug pins behave like country and name (Owen, frontend gate 2026-12-18)', () => {
+    it('pinned plan, body omits plan: the pin is used (no longer refused against a "free" default)', async () => {
+      const invite = makeInviteRow({ allowedPlan: TenantPlan.ENTERPRISE });
+      const { service, queryRunner } = makeService({ invite });
+      const { plan: _p, ...noPlan } = baseDto;
+      void _p;
+      await service.createTenant({ ...noPlan } as never);
+      expect(queryRunner.manager.save.mock.calls[0][0].plan).toBe(TenantPlan.ENTERPRISE);
+    });
+
+    it('no plan pinned, body omits plan: free, as today', async () => {
+      const { service, queryRunner } = makeService({ invite: makeInviteRow() });
+      const { plan: _p, ...noPlan } = baseDto;
+      void _p;
+      await service.createTenant({ ...noPlan } as never);
+      expect(queryRunner.manager.save.mock.calls[0][0].plan).toBe(TenantPlan.FREE);
+    });
+
+    it('pinned slug, body omits slug: the pin is used', async () => {
+      const invite = makeInviteRow({ allowedSlug: 'pinned-slug' });
+      const { service, queryRunner } = makeService({ invite });
+      const { slug: _s, ...noSlug } = baseDto;
+      void _s;
+      await service.createTenant({ ...noSlug } as never);
+      expect(queryRunner.manager.save.mock.calls[0][0].slug).toBe('pinned-slug');
+    });
+
+    it('no slug pinned and none sent: 400 naming the field, and the invite stays usable (rolled back)', async () => {
+      const { service, queryRunner } = makeService({ invite: makeInviteRow() });
+      const { slug: _s, ...noSlug } = baseDto;
+      void _s;
+      const e = await service.createTenant({ ...noSlug } as never).catch((x) => x);
+      expect(e.getStatus()).toBe(400);
+      expect(e.getResponse()).toMatchObject({ code: MeruErrorCode.VALIDATION_REQUIRED_FIELD, details: { field: 'slug' } });
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
+      expect(queryRunner.commitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('a pinned slug taken since minting: 409 MER-RES-0002 naming the invitation, distinct from the open-slug 400; rolled back, so the invite is not spent', async () => {
+      const invite = makeInviteRow({ allowedSlug: 'pinned-slug' });
+      const { service, queryRunner } = makeService({ invite, existingTenant: { id: 't-other', slug: 'pinned-slug' } });
+      const { slug: _s, ...noSlug } = baseDto;
+      void _s;
+      const e = await service.createTenant({ ...noSlug } as never).catch((x) => x);
+      expect(e.getStatus()).toBe(409);
+      expect(e.getResponse()).toMatchObject({
+        code: MeruErrorCode.RESOURCE_ALREADY_EXISTS,
+        details: { field: 'slug', setByInvitation: true },
+      });
+      expect(e.getResponse().message).toMatch(/invitation/);
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
+      expect(queryRunner.commitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('the slug taken between the check and the insert (unique violation): the same clear refusal, not a 500', async () => {
+      const invite = makeInviteRow({ allowedSlug: 'pinned-slug' });
+      const { service, queryRunner } = makeService({ invite });
+      queryRunner.manager.save.mockImplementationOnce(async () => {
+        throw Object.assign(new Error('duplicate key value violates unique constraint'), {
+          code: '23505',
+          driverError: { code: '23505', table: 'tenants' },
+        });
+      });
+      const e = await service.createTenant({ ...baseDto, slug: 'pinned-slug' } as never).catch((x) => x);
+      expect(e.getStatus()).toBe(409);
+      expect(e.getResponse()).toMatchObject({ code: MeruErrorCode.RESOURCE_ALREADY_EXISTS, details: { field: 'slug' } });
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
+    });
+  });
+
+  describe('invitation pins: allowedCountry and firmName (ADR 0037 D1, 2026-12-18)', () => {
+    it('mint stores both pins; allowedCountry must name an active overlay of the pinned vertical', async () => {
+      const { service, queryRunner, tenantSignupInviteRepo } = makeService({ invite: null });
+      withOverlays(queryRunner);
+      await service.mintSignupInvite(
+        { email: 'o@firm.example', allowedVertical: VerticalType.IMMIGRATION, allowedCountry: 'AU', firmName: '  Acme Migration ' } as never,
+        'pa-1',
+      );
+      expect(tenantSignupInviteRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ allowedCountry: 'AU', firmName: 'Acme Migration' }),
+      );
+    });
+
+    it('mint refuses allowedCountry with no overlay (400 MER-VAL-0006, listing the countries) and stores nothing', async () => {
+      const { service, queryRunner, tenantSignupInviteRepo } = makeService({ invite: null });
+      withOverlays(queryRunner);
+      const e = await service
+        .mintSignupInvite({ email: 'o@firm.example', allowedVertical: VerticalType.IMMIGRATION, allowedCountry: 'NZ' } as never, 'pa-1')
+        .catch((x) => x);
+      expect(e.getStatus()).toBe(400);
+      expect(e.getResponse()).toMatchObject({ code: 'MER-VAL-0006', details: { allowed: ['AU', 'CA'] } });
+      expect(tenantSignupInviteRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('mint refuses allowedCountry without allowedVertical (400) and stores nothing', async () => {
+      const { service, queryRunner, tenantSignupInviteRepo } = makeService({ invite: null });
+      withOverlays(queryRunner);
+      const e = await service.mintSignupInvite({ email: 'o@firm.example', allowedCountry: 'AU' } as never, 'pa-1').catch((x) => x);
+      expect(e.getStatus()).toBe(400);
+      expect(e.getResponse()).toMatchObject({ details: { field: 'allowedVertical' } });
+      expect(tenantSignupInviteRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('signup: a body country that disagrees with the pin is refused with MER-TENANT-0009, and nothing commits', async () => {
+      const invite = makeInviteRow({ allowedVertical: 'immigration', allowedCountry: 'AU' });
+      const { service, queryRunner } = makeService({ invite });
+      withOverlays(queryRunner);
+      await expect(service.createTenant({ ...baseDto, country: 'CA' } as never)).rejects.toMatchObject({
+        response: expect.objectContaining({ code: MeruErrorCode.TENANT_SIGNUP_INVITE_INVALID }),
+      });
+      expect(queryRunner.commitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('signup: an absent body country takes the pin, and the pin row is written in the same transaction', async () => {
+      const invite = makeInviteRow({ allowedVertical: 'immigration', allowedCountry: 'AU' });
+      const { service, queryRunner } = makeService({ invite });
+      withOverlays(queryRunner);
+      await service.createTenant({ ...baseDto } as never);
+      const saved = queryRunner.manager.save.mock.calls.map((c: any[]) => c[0]);
+      expect(saved).toEqual(expect.arrayContaining([expect.objectContaining({ configPackId: 'pack-au-immigration' })]));
+      expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('signup: a body name that disagrees with firmName is refused; an absent name takes the pin', async () => {
+      const refused = makeService({ invite: makeInviteRow({ firmName: 'Acme Migration' }) });
+      await expect(refused.service.createTenant({ ...baseDto, name: 'Other Firm' } as never)).rejects.toMatchObject({
+        response: expect.objectContaining({ code: MeruErrorCode.TENANT_SIGNUP_INVITE_INVALID }),
+      });
+      const ok = makeService({ invite: makeInviteRow({ firmName: 'Acme Migration' }) });
+      const { name: _drop, ...noName } = baseDto;
+      void _drop;
+      await ok.service.createTenant({ ...noName } as never);
+      expect(ok.queryRunner.manager.save.mock.calls[0][0].name).toBe('Acme Migration');
+    });
+
+    it('signup: no name in the body and no firmName pin is a 400 naming the field', async () => {
+      const { service } = makeService({ invite: makeInviteRow() });
+      const { name: _drop, ...noName } = baseDto;
+      void _drop;
+      const e = await service.createTenant({ ...noName } as never).catch((x) => x);
+      expect(e.getStatus()).toBe(400);
+      expect(e.getResponse()).toMatchObject({ details: { field: 'name' } });
+    });
+  });
+
+  describe('POST /tenants/invitations/preview (ADR 0037 D1, 2026-12-18)', () => {
+    const KEYS = ['countries', 'country', 'firmName', 'vertical'];
+
+    it('pinned country: exactly the four keys, the one overlay, never the email, slug, plan, expiry, issuer or an id', async () => {
+      const invite = makeInviteRow({
+        allowedVertical: 'immigration', allowedCountry: 'AU', firmName: 'Acme Migration',
+        allowedSlug: 'acme', allowedPlan: TenantPlan.PRO,
+      });
+      const { service, queryRunner } = makeService({ invite });
+      withOverlays(queryRunner);
+      const out = await service.previewSignupInvite(RAW_TOKEN);
+      expect(Object.keys(out).sort()).toEqual(KEYS);
+      expect(out).toEqual({
+        vertical: 'immigration', country: 'AU', firmName: 'Acme Migration',
+        countries: [{ country: 'AU', name: 'Australia: immigration' }],
+      });
+      expect(JSON.stringify(out)).not.toMatch(/owner@|acme"|pro|invite-1|platform-admin|expires/i);
+      expect(invite.usedAt).toBeNull();
+    });
+
+    it('vertical pinned only: that vertical\'s active overlays; nothing pinned: every overlay with its vertical', async () => {
+      const a = makeService({ invite: makeInviteRow({ allowedVertical: 'immigration' }) });
+      withOverlays(a.queryRunner);
+      expect(await a.service.previewSignupInvite(RAW_TOKEN)).toEqual({
+        vertical: 'immigration', country: null, firmName: null,
+        countries: [{ country: 'AU', name: 'Australia: immigration' }, { country: 'CA', name: 'Canada: immigration' }],
+      });
+      const b = makeService({ invite: makeInviteRow() });
+      withOverlays(b.queryRunner);
+      const out = await b.service.previewSignupInvite(RAW_TOKEN);
+      expect(out.countries).toEqual([
+        { vertical: 'grc', country: 'AE', name: 'UAE: banking GRC' },
+        { vertical: 'immigration', country: 'AU', name: 'Australia: immigration' },
+        { vertical: 'immigration', country: 'CA', name: 'Canada: immigration' },
+      ]);
+    });
+
+    it.each([
+      ['unknown', () => makeInviteRow({ tokenHash: hash('some-other-token') }), RAW_TOKEN],
+      ['spent', () => makeInviteRow({ usedAt: new Date() }), RAW_TOKEN],
+      ['expired', () => makeInviteRow({ expiresAt: new Date(Date.now() - 1000) }), RAW_TOKEN],
+      ['malformed (not a string)', () => makeInviteRow(), 12345 as unknown as string],
+      ['malformed (empty)', () => makeInviteRow(), ''],
+    ])('%s token: 404 with the one MER-TENANT-0009 body, after the same lookup', async (_label, row, token) => {
+      const { service, tenantSignupInviteRepo, queryRunner } = makeService({ invite: row() });
+      withOverlays(queryRunner);
+      const e = await service.previewSignupInvite(token).catch((x) => x);
+      expect(e.getStatus()).toBe(404);
+      expect(e.getResponse()).toEqual({
+        code: MeruErrorCode.TENANT_SIGNUP_INVITE_INVALID,
+        message: 'This signup invite is invalid or has expired.',
+      });
+      // Comparable timing: every outcome does the one digest lookup.
+      expect(tenantSignupInviteRepo.findOne).toHaveBeenCalledTimes(1);
+    });
+
+    it('signup refuses with the same body the preview gives (400 there, 404 here)', async () => {
+      const { service } = makeService({ invite: null });
+      const e = await service.createTenant({ ...baseDto } as never).catch((x) => x);
+      expect(e.getResponse()).toEqual({
+        code: MeruErrorCode.TENANT_SIGNUP_INVITE_INVALID,
+        message: 'This signup invite is invalid or has expired.',
+      });
+    });
+  });
+
+  describe('preview rate limit: 10 per source IP per 15 minutes', () => {
+    const { invitationPreviewRateLimit } = require('./tenant-provisioning.controller');
+    const hit = async (mw: any, ip: string) => {
+      let status = 200;
+      let body: any;
+      const res: any = {
+        headersSent: false,
+        setHeader: jest.fn(),
+        getHeader: jest.fn(),
+        append: jest.fn(),
+        status: jest.fn((s: number) => ((status = s), res)),
+        send: jest.fn((b: any) => ((body = b), res)),
+        json: jest.fn((b: any) => ((body = b), res)),
+        end: jest.fn(),
+        on: jest.fn(),
+      };
+      let passed = false;
+      await mw({ ip, method: 'POST', headers: {}, app: { get: () => 1 } }, res, () => (passed = true));
+      return { status: passed ? 200 : status, body };
+    };
+
+    it('the 11th request from one IP is a 429 MER-RATE-0001; another IP is unaffected', async () => {
+      const mw = invitationPreviewRateLimit();
+      for (let i = 0; i < 10; i++) expect((await hit(mw, '203.0.113.9')).status).toBe(200);
+      const eleventh = await hit(mw, '203.0.113.9');
+      expect(eleventh.status).toBe(429);
+      expect(JSON.stringify(eleventh.body)).toMatch(/MER-RATE-0001/);
+      expect((await hit(mw, '198.51.100.7')).status).toBe(200);
+    });
+
+    it('the 429 body carries a timestamp computed per response, not at limiter creation', async () => {
+      jest.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') });
+      try {
+        const mw = invitationPreviewRateLimit();
+        jest.setSystemTime(new Date('2026-06-01T12:00:00Z'));
+        for (let i = 0; i < 10; i++) await hit(mw, '203.0.113.50');
+        const r = await hit(mw, '203.0.113.50');
+        expect(r.status).toBe(429);
+        expect(r.body.meta.timestamp).toBe('2026-06-01T12:00:00.000Z');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('is applied to POST tenants/invitations/preview only, in IamModule', () => {
+      const src = require('fs').readFileSync(require('path').join(__dirname, 'iam.module.ts'), 'utf8');
+      expect(src).toMatch(/invitationPreviewRateLimit\(\)\)\s*\.forRoutes\(\{\s*path: 'tenants\/invitations\/preview',\s*method: RequestMethod\.POST/);
+    });
+  });
+});
+
+describe('migration 1757900000000-AddSignupInvitePins (ADR 0037 D1, 2026-12-18)', () => {
+  const run = async (dir: 'up' | 'down') => {
+    const { AddSignupInvitePins1757900000000: M } = require('../migrations/1757900000000-AddSignupInvitePins');
+    const sql: string[] = [];
+    await new M()[dir]({ query: async (q: string) => (sql.push(q.replace(/\s+/g, ' ')), []) } as any);
+    return sql.join('\n');
+  };
+
+  it('up adds two nullable columns, additive only', async () => {
+    const up = await run('up');
+    expect(up).toMatch(/ALTER TABLE "tenant_signup_invites" ADD COLUMN IF NOT EXISTS "allowedCountry" character varying\(2\)/);
+    expect(up).toMatch(/ADD COLUMN IF NOT EXISTS "firmName" character varying\(120\)/);
+    expect(up).not.toMatch(/NOT NULL|DROP|RENAME/);
+  });
+
+  it('down drops exactly those two columns', async () => {
+    const down = await run('down');
+    expect(down).toMatch(/DROP COLUMN IF EXISTS "firmName"/);
+    expect(down).toMatch(/DROP COLUMN IF EXISTS "allowedCountry"/);
+  });
+
+  it('is registered in ALL_MIGRATIONS, after M6', () => {
+    const { ALL_MIGRATIONS } = require('../config/migrations');
+    const names = ALL_MIGRATIONS.map((m: any) => m.name);
+    expect(names.indexOf('AddSignupInvitePins1757900000000')).toBeGreaterThan(names.indexOf('AddFirmSetup1757800000000'));
   });
 });

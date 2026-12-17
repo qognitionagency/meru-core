@@ -35,7 +35,10 @@ import { TenantProvisioningService } from './tenant-provisioning.service';
 // import is erased, `design:paramtypes` degrades to `Object`, and validation is
 // skipped entirely — the same silent no-op that made this an interface a bug.
 import { CreateTenantDto } from './dto/create-tenant.dto';
-import { MintTenantSignupInviteDto } from './dto/mint-tenant-signup-invite.dto';
+import {
+  MintTenantSignupInviteDto,
+  PreviewTenantSignupInviteDto,
+} from './dto/mint-tenant-signup-invite.dto';
 import { ResendAdminInviteDto } from './dto/resend-admin-invite.dto';
 import { CheckSlugDto } from './dto/check-slug.dto';
 import { DeleteTenantDto } from './dto/delete-tenant.dto';
@@ -48,6 +51,40 @@ import { Public } from './decorators/public.decorator';
 import { PlatformRole } from './enums/platform-role.enum';
 import { TenancyService } from '../core/tenancy/tenancy.service';
 import type { AuthenticatedRequest } from '../common/types';
+import rateLimit from 'express-rate-limit';
+
+/**
+ * ADR 0037 D1: `POST /tenants/invitations/preview` is public and answers a
+ * token guess, so it gets its own limit: 10 requests per source IP per 15
+ * minutes, then 429 `MER-RATE-0001`. Keyed on `req.ip` only (behind
+ * `trust proxy`, `TRUST_PROXY_HOPS`), the same keying as the global limiter in
+ * `src/main.ts`, never on the token: a guesser rotates tokens. Applied as Nest
+ * middleware in `IamModule`, so both entrypoints (`src/main.ts` and Vercel's
+ * `api/index.js`, which boot the same AppModule) carry it. In-memory per
+ * process, like the global limiter.
+ */
+export function invitationPreviewRateLimit() {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.ip || req.socket?.remoteAddress || 'unknown',
+    // The key is req.ip by design; the library's own trust-proxy and IPv6
+    // advice is logged, not enforced, and the keying above is deliberate.
+    validate: false,
+    // A function, so `timestamp` is the time of each refusal, not of boot.
+    message: () => ({
+      data: null,
+      meta: { requestId: 'rate-limited', timestamp: new Date().toISOString(), version: 'v1' },
+      error: {
+        code: 'MER-RATE-0001',
+        message: 'Too many requests. Please try again later.',
+        helpUrl: 'https://docs.meru.dev/errors#mer-rate-0001',
+      },
+    }),
+  });
+}
 
 @ApiTags('tenant-provisioning')
 @Controller('tenants')
@@ -408,6 +445,27 @@ export class TenantProvisioningController {
       `Mint signup invite for ${dto.email} (DEF-1)`,
       () => this.tenantProvisioningService.mintSignupInvite(dto, req.user.id),
     );
+  }
+
+  @Post('invitations/preview')
+  @Public()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'What a signup invitation pins, for the signup form (ADR 0037 D1)',
+    description:
+      'Public. Token in the body, never the URL. Returns exactly ' +
+      '`{vertical, country, countries, firmName}`: the pins (null when not ' +
+      'pinned) and the countries the form may offer. Never the email, slug, ' +
+      'plan, expiry, issuer or any id. Read-only: the invitation is not used. ' +
+      'Unknown, used, expired and malformed tokens all get one 404 ' +
+      '`MER-TENANT-0009`. Limited to 10 requests per IP per 15 minutes (429 ' +
+      '`MER-RATE-0001`). Signup still enforces every pin itself.',
+  })
+  @ApiResponse({ status: 200, description: 'The invitation\'s pins and the countries on offer' })
+  @ApiResponse({ status: 404, description: 'MER-TENANT-0009: no live invitation for that token' })
+  @ApiResponse({ status: 429, description: 'MER-RATE-0001: rate limited' })
+  async previewInvitation(@Body() dto: PreviewTenantSignupInviteDto) {
+    return this.tenantProvisioningService.previewSignupInvite(dto?.token);
   }
 
   @Post('signup')

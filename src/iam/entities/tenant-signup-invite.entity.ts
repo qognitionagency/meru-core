@@ -61,6 +61,18 @@ export class TenantSignupInvite {
   @Column({ type: 'varchar', nullable: true })
   allowedPlan: string | null;
 
+  /**
+   * ADR 0037 D1: pins the firm's country (ISO 3166-1 alpha-2). Checked at mint
+   * against the active overlays of `allowedVertical`; at signup a disagreeing
+   * body `country` is refused and an absent one takes the pin.
+   */
+  @Column({ type: 'varchar', length: 2, nullable: true })
+  allowedCountry: string | null;
+
+  /** ADR 0037 D1: pins the firm's display name (`tenants.name`). */
+  @Column({ type: 'varchar', length: 120, nullable: true })
+  firmName: string | null;
+
   @Column({ type: 'timestamptz' })
   expiresAt: Date;
 

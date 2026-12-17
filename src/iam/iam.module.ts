@@ -1,4 +1,4 @@
-import { forwardRef, Module } from '@nestjs/common';
+import { forwardRef, Module, RequestMethod } from '@nestjs/common';
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
@@ -22,7 +22,10 @@ import { PolicyGuard } from './guards/policy.guard';
 import { VerticalPolicyService } from '../core/verticals/vertical-policy.service';
 import { CoreModule } from '../core/core.module';
 import { TenantProvisioningService } from './tenant-provisioning.service';
-import { TenantProvisioningController } from './tenant-provisioning.controller';
+import {
+  TenantProvisioningController,
+  invitationPreviewRateLimit,
+} from './tenant-provisioning.controller';
 import { PlatformController } from './platform.controller';
 import { TenantModule } from '../tenant/tenant.module';
 import { TenantSetting } from '../tenant/entities/tenant-setting.entity';
@@ -94,5 +97,9 @@ import { MfaAttemptLimitInterceptor } from './interceptors/mfa-attempt-limit.int
 export class IamModule {
   configure(consumer: any) {
     consumer.apply(TenantContextMiddleware).forRoutes('*');
+    // ADR 0037 D1: the public invitation preview's own limit (10 / IP / 15 min).
+    consumer
+      .apply(invitationPreviewRateLimit())
+      .forRoutes({ path: 'tenants/invitations/preview', method: RequestMethod.POST });
   }
 }

@@ -53,6 +53,7 @@ import { AddAuthAttempts1757500000000 } from '../migrations/1757500000000-AddAut
 import { AddTenantConfigPinUnique1757600000000 } from '../migrations/1757600000000-AddTenantConfigPinUnique';
 import { ExpandLeadIntakeReferredBy1757700000000 } from '../migrations/1757700000000-ExpandLeadIntakeReferredBy';
 import { AddFirmSetup1757800000000 } from '../migrations/1757800000000-AddFirmSetup';
+import { AddSignupInvitePins1757900000000 } from '../migrations/1757900000000-AddSignupInvitePins';
 
 /**
  * Every migration, bundled. The Vercel serverless bundle cannot glob the
@@ -165,4 +166,8 @@ export const ALL_MIGRATIONS = [
   // Registered in the same change as the migration file and ALL_ENTITIES.
   // NOT YET APPLIED anywhere.
   AddFirmSetup1757800000000,
+  // ADR 0037 D1 (2026-12-18): invite pins `allowedCountry` and `firmName`.
+  // Additive; the entity carries both, so the empty-database bootstrap gets
+  // them from synchronize(). NOT YET APPLIED anywhere.
+  AddSignupInvitePins1757900000000,
 ];

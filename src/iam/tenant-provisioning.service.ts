@@ -55,6 +55,22 @@ import {
 // an interface here meant signup ran with no validation at all.
 export { CreateTenantDto };
 
+/** `POST /tenants/invitations/preview` (ADR 0037 D1): exactly these four keys. */
+export interface SignupInvitePreview {
+  /** The pinned vertical, else null. */
+  vertical: string | null;
+  /** The pinned country, else null. */
+  country: string | null;
+  /**
+   * Country pinned: that one overlay. Vertical pinned only: its active
+   * overlays. Neither: every vertical's active overlays, each with `vertical`.
+   * Empty when a pinned overlay is no longer active (signup would refuse).
+   */
+  countries: Array<{ vertical?: string; country: string; name: string }>;
+  /** The pinned firm name, else null. */
+  firmName: string | null;
+}
+
 export interface TenantWorkspaceResponse {
   tenant: Tenant;
   user: Partial<User>;
@@ -214,6 +230,22 @@ export class TenantProvisioningService {
     inviteUrlError?: string;
     delivered: boolean;
   }> {
+    // ADR 0037 D1: a country pin must name an active overlay of the pinned
+    // vertical, checked before anything is stored. Tenant scope: none;
+    // `config_packs` is platform data, read on the caller's context (the
+    // controller runs this under `runAsGod`).
+    if (dto.allowedCountry) {
+      if (!dto.allowedVertical) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+          message: 'allowedCountry needs allowedVertical: a country pack belongs to a vertical.',
+          details: { field: 'allowedVertical' },
+        });
+      }
+      await packForCountry(this.dataSource.manager, dto.allowedVertical, dto.allowedCountry);
+    }
+    const firmName = dto.firmName?.trim() || null;
+
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + this.SIGNUP_INVITE_TTL_MS);
     const email = dto.email.trim();
@@ -224,6 +256,8 @@ export class TenantProvisioningService {
       allowedSlug: dto.allowedSlug ?? null,
       allowedVertical: dto.allowedVertical ?? null,
       allowedPlan: dto.allowedPlan ?? null,
+      allowedCountry: dto.allowedCountry ?? null,
+      firmName,
       expiresAt,
       usedAt: null,
       issuedBy,
@@ -266,6 +300,71 @@ export class TenantProvisioningService {
     };
   }
 
+  /**
+   * `POST /tenants/invitations/preview` (ADR 0037 D1, 2026-12-18): what an
+   * invitation pins, for the signup form to show. Read-only: never marks the
+   * invite used, writes no audit row, and logs the outcome only (never the
+   * token or the email).
+   *
+   * The answer is the fixed four-key projection and nothing else. Unknown,
+   * spent, expired and malformed tokens all get one 404 with the body signup
+   * gives, after the same single lookup by digest, so the route says nothing
+   * about which invites exist.
+   *
+   * Tenant scope: none. `tenant_signup_invites` is pre-tenant (bypass-only
+   * RLS), read as a named `runAsSystem` lookup of one row by SHA-256 digest;
+   * `config_packs` is platform data.
+   */
+  async previewSignupInvite(token: unknown): Promise<SignupInvitePreview> {
+    const refused = () =>
+      new HttpException(
+        {
+          code: MeruErrorCode.TENANT_SIGNUP_INVITE_INVALID,
+          message: 'This signup invite is invalid or has expired.',
+        },
+        HttpStatus.NOT_FOUND,
+      );
+    const wellFormed = typeof token === 'string' && token.length > 0 && token.length <= 512;
+    const tokenHash = this.hashInviteToken(wellFormed ? (token as string) : '');
+
+    return TenantContext.runAsSystem('preview signup invitation', async () => {
+      const invite = await this.tenantSignupInviteRepo.findOne({ where: { tokenHash } });
+      if (!wellFormed || !invite || invite.usedAt || !(new Date(invite.expiresAt) > new Date())) {
+        this.logger.log('Signup invitation preview: refused (404)');
+        throw refused();
+      }
+
+      const manager = this.dataSource.manager;
+      const countryOf = (p: ConfigPack) => {
+        const c = (p.schema as { country?: unknown } | null)?.country;
+        return typeof c === 'string' && c ? c : null;
+      };
+      const vertical = invite.allowedVertical ?? null;
+      const country = invite.allowedCountry ?? null;
+      const overlays = vertical
+        ? await activeOverlays(manager, vertical)
+        : (await manager.find(ConfigPack, { where: { isActive: true } })).filter((p) => countryOf(p) !== null);
+
+      let countries: SignupInvitePreview['countries'];
+      if (country) {
+        countries = overlays
+          .filter((p) => countryOf(p) === country)
+          .map((p) => ({ country: countryOf(p)!, name: p.name }));
+      } else if (vertical) {
+        countries = overlays
+          .map((p) => ({ country: countryOf(p)!, name: p.name }))
+          .sort((a, b) => a.country.localeCompare(b.country));
+      } else {
+        countries = overlays
+          .map((p) => ({ vertical: p.vertical as string, country: countryOf(p)!, name: p.name }))
+          .sort((a, b) => a.vertical.localeCompare(b.vertical) || a.country.localeCompare(b.country));
+      }
+
+      this.logger.log('Signup invitation preview: shown (200)');
+      return { vertical, country, countries, firmName: invite.firmName ?? null };
+    });
+  }
+
   async createTenant(dto: CreateTenantDto): Promise<TenantWorkspaceResponse> {
     // Signup is the one operation that *creates* the tenant it would otherwise
     // need to be scoped to. With no tenant bound, the WITH CHECK on `tenants`
@@ -275,7 +374,7 @@ export class TenantProvisioningService {
     // identity-establishing paths in IamService. The bypass ends when this
     // callback returns — it does not leak to the rest of the request.
     return TenantContext.runAsSystem(
-      `provision tenant workspace ${dto.slug}`,
+      `provision tenant workspace ${dto.slug ?? '(slug from invitation)'}`,
       () => this.createTenantInternal(dto),
     );
   }
@@ -283,7 +382,7 @@ export class TenantProvisioningService {
   private async createTenantInternal(
     dto: CreateTenantDto,
   ): Promise<TenantWorkspaceResponse> {
-    this.logger.log(`Creating new tenant workspace: ${dto.slug}`);
+    this.logger.log(`Creating new tenant workspace: ${dto.slug ?? '(slug from invitation)'}`);
 
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
@@ -337,8 +436,10 @@ export class TenantProvisioningService {
         throw inviteInvalid();
       }
 
-      const requestedPlan = dto.plan || TenantPlan.FREE;
-      if (invite.allowedSlug && invite.allowedSlug !== dto.slug) {
+      // Every pin behaves the same way (Owen, 2026-12-18): a body value that
+      // disagrees with a pin is refused; an omitted one takes the pin; with no
+      // pin, today's default (plan `free`; slug has none and is required).
+      if (invite.allowedSlug && dto.slug && invite.allowedSlug !== dto.slug) {
         throw inviteInvalid();
       }
       // Compared as strings: `allowedVertical`/`allowedPlan` are stored as
@@ -352,18 +453,67 @@ export class TenantProvisioningService {
       }
       if (
         invite.allowedPlan &&
-        invite.allowedPlan !== (requestedPlan as string)
+        dto.plan &&
+        invite.allowedPlan !== (dto.plan as string)
       ) {
         throw inviteInvalid();
       }
 
+      // ADR 0037 D1 (2026-12-18): the country and firm-name pins, refused with
+      // the same code as every other invite disagreement.
+      if (invite.allowedCountry && dto.country && dto.country !== invite.allowedCountry) {
+        throw inviteInvalid();
+      }
+      const bodyName = dto.name?.trim() || null;
+      if (invite.firmName && bodyName && bodyName !== invite.firmName) {
+        throw inviteInvalid();
+      }
+      const effectiveName = invite.firmName ?? dto.name ?? null;
+      if (!effectiveName || !effectiveName.trim()) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+          message: 'name is required: this invitation does not set the firm name.',
+          details: { field: 'name' },
+        });
+      }
+      const effectiveCountry = invite.allowedCountry ?? dto.country;
+
       // Where the issuer pinned a value, it is authoritative — the checks
       // above only prove the client did not disagree with it.
       const effectiveSlug = invite.allowedSlug ?? dto.slug;
+      if (!effectiveSlug) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+          message: 'slug is required: this invitation does not set the web address.',
+          details: { field: 'slug' },
+        });
+      }
       const effectiveVertical =
         (invite.allowedVertical as VerticalType | null) ?? dto.vertical;
       const effectivePlan =
-        (invite.allowedPlan as TenantPlan | null) ?? requestedPlan;
+        (invite.allowedPlan as TenantPlan | null) ?? dto.plan ?? TenantPlan.FREE;
+
+      // A slug the invitation reserved, taken since it was minted: the firm
+      // cannot fix that by editing the form, so it gets its own answer. Every
+      // refusal in this transaction rolls back the burn above, so the invite
+      // is NOT spent; but with this pin it can never succeed, and the issuer
+      // has to mint a new one.
+      const pinnedSlugTaken = () =>
+        new ConflictException({
+          code: MeruErrorCode.RESOURCE_ALREADY_EXISTS,
+          message:
+            'The web address this invitation reserved is already in use. Ask whoever invited you ' +
+            'for a new invitation.',
+          details: { field: 'slug', setByInvitation: true },
+        });
+      const slugTakenAtInsert = () =>
+        invite.allowedSlug
+          ? pinnedSlugTaken()
+          : new ConflictException({
+              code: MeruErrorCode.RESOURCE_ALREADY_EXISTS,
+              message: `Slug ${effectiveSlug} is already taken`,
+              details: { field: 'slug', setByInvitation: false },
+            });
 
       // 1. Validate slug uniqueness
       const existingTenant = await queryRunner.manager.findOne(Tenant, {
@@ -371,6 +521,7 @@ export class TenantProvisioningService {
       });
 
       if (existingTenant) {
+        if (invite.allowedSlug) throw pinnedSlugTaken();
         throw new BadRequestException(`Slug ${effectiveSlug} is already taken`);
       }
 
@@ -380,7 +531,7 @@ export class TenantProvisioningService {
       const countryChoice = await this.chooseCountryPack(
         queryRunner.manager,
         effectiveVertical,
-        { country: dto.country },
+        { country: effectiveCountry },
         null,
         false,
       );
@@ -388,7 +539,7 @@ export class TenantProvisioningService {
       // 2. Create tenant (workspace)
       const tenant = queryRunner.manager.create(Tenant, {
         id: randomUUID(),
-        name: dto.name,
+        name: effectiveName,
         slug: effectiveSlug,
         vertical: effectiveVertical,
         status: TenantStatus.TRIAL,
@@ -414,7 +565,16 @@ export class TenantProvisioningService {
         createdAt: new Date(),
       });
 
-      await queryRunner.manager.save(tenant);
+      try {
+        await queryRunner.manager.save(tenant);
+      } catch (err) {
+        // Taken between the check above and this insert (`tenants.slug` is
+        // unique): the same refusal, not a 500.
+        const code = (err as { code?: string; driverError?: { code?: string } })?.driverError?.code ??
+          (err as { code?: string })?.code;
+        if (code === '23505') throw slugTakenAtInsert();
+        throw err;
+      }
 
       // 3. Create admin user
       const hashedPassword = await this.hashPassword(dto.password);

@@ -34,18 +34,27 @@ export const COUNTRY_DOC =
  * tenant, leaving an orphan row behind.
  */
 export class CreateTenantDto {
-  @ApiProperty({ example: 'Acme Immigration' })
+  @ApiPropertyOptional({
+    example: 'Acme Immigration',
+    description:
+      'Required unless the invitation pins `firmName` (ADR 0037 D1), in which case it may be ' +
+      'omitted and the pin is used; a different name is refused.',
+  })
+  @IsOptional()
   @IsString()
   @MinLength(2)
   @MaxLength(120)
-  name: string;
+  name?: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     example: 'acme-immigration',
     description:
       'URL-safe workspace identifier. Lowercase letters, digits and single ' +
-      'hyphens only — it becomes part of the tenant hostname.',
+      'hyphens only — it becomes part of the tenant hostname. Required unless the ' +
+      'invitation pins one (`allowedSlug`), in which case omit it and the pin is ' +
+      'used; a different value is refused.',
   })
+  @IsOptional()
   @IsString()
   @MinLength(3)
   @MaxLength(63)
@@ -53,7 +62,7 @@ export class CreateTenantDto {
     message:
       'slug must be lowercase alphanumeric with single hyphens between segments',
   })
-  slug: string;
+  slug?: string;
 
   @ApiProperty({ enum: VerticalType, example: VerticalType.IMMIGRATION })
   @IsEnum(VerticalType, {

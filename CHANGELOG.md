@@ -14,9 +14,22 @@ Releases reach production by hand (branch `staging` -> `main`, then a manual Ren
 
 ## [Unreleased]
 
-Sits uncommitted on branch `phase2/hardening-1`: **126 changed paths** by `git status --short | wc -l`
-on 2026-12-17 (it was 84 at the first count that day; untracked folders count once). Nothing here is on
-`staging` or `main`, nothing is deployed. This tree passed the code gate (Owen) on 2026-12-17 per the
+> **Update, 2026-12-17 (later the same day): the tree described below is now committed.** `phase2/hardening-1`
+> is at `ba5225d`, which is `b7af28a` plus 4 commits (listed under "Gate, pin and cancel round" below). The
+> request that asked for this update says `staging` is at the same commit. [UNVERIFIED: there is no local
+> staging ref in this clone and I did not fetch, so I did not read it.] The paragraph that follows was
+> written before the commit and is kept as the record of what was counted then: "uncommitted" and "126
+> changed paths" are **no longer true**. `git status --short` in this clone printed nothing at the time of
+> this edit. Whether production runs any of it is not known from here
+> ([UNVERIFIED]; production was not touched).
+>
+> **Test and build, reported by the coordinator, not run by me:** `npm test` **214 suites / 2,382 tests
+> passing**, `npm run build` and `npm run check:cjs` exit 0 (re-run, do not quote). **Dev's route count was
+> 296 paths / 351 operations before this push; the count after it is [NEEDS DATA: re-measure
+> GET /api-json on dev once the deploy is live].** Do not quote a new figure until then.
+
+Sat uncommitted on branch `phase2/hardening-1` when first written: **126 changed paths** by `git status --short | wc -l`
+on 2026-12-17 (it was 84 at the first count that day; untracked folders count once). This tree passed the code gate (Owen) on 2026-12-17 per the
 request that asked for this update; `[UNVERIFIED: I did not read the verdict, only that it was reported]`.
 `npm test` in this working tree, run 2026-12-17: **200 suites / 2,223 tests, all passing** (re-run, do not
 quote). Earlier the same day it read 188 / 2,088; 19 of those had failed in two VAC suites until stale spec
@@ -25,10 +38,99 @@ files, already on `main`).
 
 **The app was not booted locally on this tree.** The local `.env` points at the production database
 (`docs/runbooks/environments.md` section 1). Do not boot it there to check. Verification is unit specs
-only; nothing was run against dev.
+only; nothing was run against dev at the time of that count.
 
 **Deploy prerequisite: set `APP_URL` on each API before this ships.** See "Changed, mail links" below. It is
-not declared in `render.yaml`.
+not declared in `render.yaml`. **Reported 2026-12-17: `APP_URL` is unset on `meru-core-api-dev`**
+`[UNVERIFIED: I did not read Render's environment values]`, so dev sends no invite or reset mail and returns
+`inviteUrl: null`. See `docs/runbooks/first-customer-readiness.md` row 41.
+
+### Gate, pin and cancel round, 2026-12-17 (4 commits, `b7af28a`..`ba5225d`)
+
+**Root cause found on dev.** No firm was ever pinned to a country pack. Nothing in the code creates a pin
+except an operator calling `POST /config-packs/pin/:tenantId` by hand, and neither creation path takes a
+country (ADR 0037 section 1). So an immigration firm was served the base `immigration` pack, which binds no
+stage, and the payment gate (ADR 0030), the VAC rule and the AU workflows applied to **nobody**. Nothing said
+so. A passing spec was not a running gate: the specs handed the gate a pack; no spec went through a firm.
+
+**Fixed and committed (ADR 0030, ADR 0036):**
+- **The gate fails closed on an unreadable pin** (`1731ad7`). `VerticalPackService.forVertical` takes
+  `{ failClosed }`; the payment gate asks for it and answers **503 `MER-SRV-0005`** when the pin table cannot
+  be read, instead of silently serving the base pack. Every other reader keeps the fallback to the base pack.
+  `bindingPacksFor` lists the packs that bind a stage for a record type. `GET /config-packs/:id` with an id
+  that is not a UUID is now 404, not 500.
+- **A firm with no country pin is no longer silent** (`6a8d436`). When an immigration firm resolves a pack
+  that binds no stage and another active pack in the vertical does, the gate writes an error log and a
+  **WARNING audit row `payment_gate.not_armed`**, once per process. ADR 0037 D2 says to narrow it so it fires
+  only for a firm with no pin and no recorded "no country pack" decision, not for a firm correctly pinned to
+  CA, GB or NZ; that narrowing is not built (see "Not shipped" below), so today it can fire for those too
+  `[UNVERIFIED: not run against a CA, GB or NZ firm]`.
+- **ADR 0036 D2: no passing a gated step** (`6a8d436`). `assertMayMove` (was `assertMayLeaveStage`) runs on
+  `PATCH /crm/entities/:id` and on the workflow paths and refuses a move that would pass a gated step the gate
+  would refuse. A target stage the pack does not declare is **400 `MER-VAL-0006`** (PATCH only).
+- **ADR 0036 D3: `charge_not_raised`** (`6a8d436`). A step-gated stage with no live charge for it is refused
+  with `details.reason: "charge_not_raised"` (409 `MER-RES-0006`) until a charge is raised for it or a firm
+  admin waives it with a recorded reason through the existing `paymentGateOverride`. Fees are raised by an
+  explicit staff action, never automatically. The loader now warns about a gated step that no fee and no plan
+  stage declares.
+- **ADR 0036 D3.1: `POST /payments` accepts optional `atStep`** (`7a7e142`), validated against the pack's
+  declared steps for the caller's own record type (an undeclared value is 400 `MER-VAL-0006`).
+- **ADR 0036 D3a: only a firm admin may cancel a charge, with a reason** (`7a7e142`).
+  `PATCH /payments/:id/settle` with `status: "cancelled"` answers **403 `MER-AUTH-0009`** unless the actor is
+  `firm_admin` (an impersonation session is refused too; a bare `platform_admin` is refused by ADR 0036 D3a, and `payments.service.ts:692` checks `firm_admin` in the actor's roles), and needs `reason`, 10
+  to 500 characters, stored in `payments.metadata.cancelReason` with `cancelledBy` and `cancelledAt`. Audit
+  in the ADR 0030 D5 pattern: a strict `payment.cancel_requested` row before the change (503 and no change if
+  it cannot be written), then `payment.cancelled` (CRITICAL when the charge has `atStep` or the record sits at
+  a gated step), or `payment.cancel_not_applied` on a save failure. Settle, refund and cancel are now
+  **conditional updates** (`UPDATE payments ... WHERE id AND "tenantId" AND status = <status read>`,
+  `payments.service.ts` near line 652): the call that loses a race gets **409 `MER-RES-0005`**
+  (`RESOURCE_VERSION_CONFLICT`). Refunds are unchanged for staff; under D3 a refunded charge counts as not
+  raised, so a refund at a gated step re-arms the gate.
+- Specs added: `payment-gate-pass-and-raised`, `payment-gate-pin-resolution`, `payments-cancel-and-atstep`,
+  `crm-stage-move`, `config-pack-loader-uncharged-gates` (`git diff --stat b7af28a..ba5225d`).
+
+**Not shipped, being built now: ADR 0037 (country pack at provisioning).** `ba5225d` adds **only the ADR**
+(`docs/adr/0037-country-pack-pin-at-provisioning.md`, "Partly accepted"). Accepted by the operator on
+2026-12-17: **D1** a country is required at creation and the pin is written in the same transaction as the
+tenant; **D3** an unpinned immigration firm is refused writes and allowed reads (`409 MER-TENANT-0016`),
+behind the env var `COUNTRY_PACK_ENFORCEMENT` (`off` | `on`, default `off`), switched on per environment only
+when the operator dashboard shows 0 unpinned firms, Jonas cross-checks the count, and the operator confirms in
+writing; **D2** as applied: the dev demo firm is pinned to AU and production gets a read-only preview first,
+with the operator supplying each firm's country. Still Proposed: the "no country pack" exception, the
+partner's allowed countries, and `pinnedVersion` as a label (D4). As read on 2026-12-17, none of this is in
+`src/`: `grep -rn "COUNTRY_PACK_ENFORCEMENT\|MER-TENANT-0016\|country-pack-preview" src` finds nothing, and
+`POST /tenants` and `POST /tenants/signup` still take no country. Luke is building it in the working tree.
+Until it ships, **pinning is a manual platform-admin act**
+(`docs/runbooks/pin-a-firm-to-a-country-pack.md`) and a new firm is created unpinned.
+
+**Pack versions on disk, re-read 2026-12-17 (read with a node one-liner over `packages/config-packs`, at `ba5225d`):**
+`immigration` **2.13.0**, `au-immigration` **2.11.0**, `ca-`, `uk-` and `nz-immigration` **2.7.0**. The
+"Pack versions on disk" bullet under "Added" below gives 2.11.0 / 2.9.0 / 2.5.0; **that bullet is out of date
+against the files** (the pack file at `b7af28a` already reads AU 2.11.0). I have not edited it: check which
+is right before quoting either. `[UNVERIFIED: which versions dev and production hold; not read from either
+database.]`
+
+**Known open, found in this round:**
+- **Fee data is missing for two of the three AU gated steps.** The AU overlay gates `signup_payment`, `apf`
+  and `lodgement_fee` (`wf_visa_matter`). No fee in `au-immigration.json` names `signup_payment` or `apf`; the
+  plan `staged_482` names `signup_payment` as a stage; the only fees with an `atStep` are `gov_482_primary`
+  and `gov_482_dependent` (`lodgement_fee`) and two disbursements (`document_request`). So the lodgement fees
+  exist for the 482 only, and a case at `signup_payment` or `apf` is refused `charge_not_raised` until staff
+  raise a charge by hand with that `atStep`, or a firm admin waives it. This is the intended fail-safe (ADR
+  0036 D3.6), and it is also a pack-data gap: which fee `signup_payment` collects is an open operator question
+  (ADR 0036 section 2, D3 table).
+- **Charges raised under base step names do not count against overlay steps.** The base pack's fees carry
+  base step names (`lodgement`, `document_collection`); the AU overlay's are `lodgement_fee`,
+  `document_request`. Pinning a firm that already has charges leaves those rows as history and they will not
+  satisfy an overlay step (ADR 0037 D2).
+- **The pin routes do not check what they pin.** `ConfigPackService.pinToTenant` calls `findById` and nothing
+  else: it does not check that the pack is active, that its vertical is the firm's, or that `pinnedVersion`
+  equals the pack's version. `VerticalPackService` then ignores a pin whose pack is inactive or of another
+  vertical and serves the base pack, so a wrong pin looks accepted and changes nothing. Read back with
+  `GET /config-packs/effective/<tenantId>/<code>` or the firm's navigation, not the 201.
+- The Swagger text on `POST /config-packs/pin/:tenantId` still says "Version-pins a tenant so pack updates do
+  not silently change its behaviour". It is wrong: `forVertical` serves the pinned pack's current row and a
+  pack upgrade overwrites it in place (ADR 0037 D4, "label, not a lock"). Not corrected in code.
 
 ### Security
 - Document intelligence no longer raises the `duplicate_document` fraud signal. It came from a

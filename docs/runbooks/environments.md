@@ -29,7 +29,7 @@ encryption-key ruling, verification greps), [`provision-a-database.md`](provisio
 | **Auto-deploy** | **on** (`autoDeploy: yes`, trigger `commit`) | **off** (`autoDeploy: no`, trigger `off`) |
 | Last deploy seen | all four `live`; API `1630214`, frontends `a0eba45` | all four `live`; same commits; **each service has exactly one deploy** (see section 8) |
 | Database | Neon project `meru-dev` (`divine-mud-63739668`, `aws-us-east-2`, Postgres 18), branch `main`, endpoint `ep-calm-dew-bd0oeiv2` | Neon endpoint `ep-small-darkness-aeyx0p5j`, `us-east-2`, database `neondb`, Postgres **18.7** (measured). **Its Neon project is not in the Neon org the CLI is signed into** (section 8) |
-| Migrations applied | **53** (last `1757600000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
+| Migrations applied | **54** (last `1757700000000`, applied 2026-12-17, section 5; measured) | 52 (last `1757500000000`) `[UNVERIFIED: not re-read after 2026-11-17]` |
 | Data | synthetic: tenants `demo`, `xt-alpha-19305`, `xt-bravo-2311`; 6 users; `watchlist_entries` **0** | real accounts: 4 tenants, 7 users; `watchlist_entries` 31,773 (stale, section 5) |
 | Config packs stored | 10; **measured 2026-12-17:** immigration `2.13.0`, au `2.11.0`, ca/uk/nz `2.7.0`, grc and four GRC overlays `2.1.0` (= the files at `ba5225d`) | 10, immigration `2.10.0` as of 2026-11-17 `[UNVERIFIED: not re-read; the loader is skipped, so production holds the old rows until a reload]` |
 | Health today | 200, `database: up`, capabilities 1 live / 0 degraded / 13 unconfigured | 200, `database: up`, capabilities 3 live / 0 degraded / 11 unconfigured |
@@ -224,6 +224,36 @@ which holds no `DATABASE_URL`; and `npm run migration:run` and the TypeORM CLI c
 `meru-core/.env` (production) from the working directory. Running the CLI from an empty directory (`node
 node_modules/typeorm/cli.js migration:run -d <abs path>/dist/src/config/data-source.js`) with `DATABASE_URL` exported
 loads no `.env` at all. The host label was printed and matched `ep-calm-dew-bd0oeiv2` before anything ran.
+
+**Dated fact, 2026-12-17 (UTC; 2026-12-18 IST): `1757700000000-ExpandLeadIntakeReferredBy` (ADR 0028 D8a, release C1)
+was rehearsed forward, back, forward on dev only, before its code was pushed.** Target proven first: host label
+`ep-calm-dew-bd0oeiv2`, direct, not a pooler, not `ep-small-darkness`; owner and `meru_app` URLs both from `.env.staging`,
+the CLI run from an empty directory so `meru-core/.env` (production) was never loaded. **Restore point:** Neon branch
+`pre-m4-rehearsal-20261218` (`br-proud-thunder-bdd0di6g`) of `meru-dev` `main`, created 2026-12-17T19:00:59Z with
+`neon branches create --project-id divine-mud-63739668 --parent main --no-compute --no-secrets` (no compute, so it costs
+no hours; it is a copy-on-write snapshot, not deleted, `[UNVERIFIED: free-plan branch limit and history window]`).
+Measured: 53 applied and this the only pending one; both tables empty, `tenant_isolation` policy and ENABLE+FORCE RLS on
+both, no triggers, no functions matching `%referred_by%` in schema `app`. Because both tables were empty, **four marked
+rows** (`M4-REHEARSAL-DELETE-ME`, tenant `demo`: two keys, one with a NULL `defaultPartner`, and two submissions, one
+with a NULL `partner`) were inserted as the owner **before** the first forward run, to exercise the backfill.
+- **Forward:** both new columns, two `BEFORE INSERT OR UPDATE` triggers (enabled) and two `invoker` functions exist;
+  `old IS DISTINCT FROM new` counts 0 on both tables; the old value was copied and the NULL stayed NULL.
+- **Trigger behaviour, as `meru_app` (no `BYPASSRLS`) with `app.current_tenant_id` bound to `demo`:** an insert writing
+  only the old column filled the new one, and the reverse; an update of either side moved the other; clearing the old
+  side to NULL cleared the new; one update setting the two to different values left both at the NEW value (as the ADR
+  records); an update of an unrelated column left the pair alone; a different dev tenant saw none of the test rows.
+  24 checks in that run, 0 failed. This is the first time the trigger ran on a real Postgres.
+- **`down()` (`migration:revert`, this migration only):** the schema snapshot (columns, triggers, functions, policies,
+  RLS flags, `migrations`) was identical (JSON string comparison) to the one taken before the forward run, and the md5 of every `id:old-value`
+  in both old columns was unchanged.
+- **Forward again:** same structure as the first forward run, zero differences, backfill repeated. `migrations` holds
+  **54** rows, latest `1757700000000`.
+- **Removed:** every row I inserted, deleted as `meru_app` (3 keys and 2 submissions from the trigger tests, 2 keys and
+  2 submissions seeded), then counted: 0 and 0, as before. Nothing else on dev was changed. Dev `/api/v1/health` 200
+  `"database":"up"`, `/api/v1/health/ready` 200 afterwards.
+- **Not rehearsed:** an old-code writer and a new-code writer in flight together `[UNVERIFIED]`, production, and the
+  empty-database replay by `MigrateService` `[UNVERIFIED]`. Production stays at 52 migrations
+  `[UNVERIFIED: not re-read]`; run this one there with the production steps above, after a fresh dump.
 
 **Dev (writes to dev only).**
 ```bash

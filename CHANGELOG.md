@@ -36,6 +36,18 @@ Releases reach production by hand (branch `staging` -> `main`, then a manual Ren
 > `1757500000000`" in the paragraph below are no longer true. It was run on **dev only**
 > (`docs/runbooks/environments.md` section 5); production stays at 52 and must run it before the code that
 > relies on it ships there.
+>
+> **2026-12-17 (dev, measured): `1757700000000-ExpandLeadIntakeReferredBy`** (ADR 0028 D8a, release C1) was rehearsed
+> forward, back, forward on dev only, before its code was pushed; detail in `docs/runbooks/environments.md` section 5.
+> It adds `lead_intake_keys."defaultReferredBy"` and `lead_intake_submissions."referredBy"` beside the old columns
+> with a trigger per table keeping each pair equal; dev now has 54 migrations applied, production stays at 52.
+> **API response fields renamed:** an intake key is now returned with `defaultReferredBy` (was `defaultPartner`) and a
+> submission with `referredBy` (was `partner`), because the entities name the new properties and map them onto the old
+> columns (`src/crm/intake/entities/lead-intake-key.entity.ts:73`, `lead-intake-submission.entity.ts:92`, read at
+> `0938c6a`). The request aliases `defaultPartner` on key creation and `partner` on `POST /intake/leads` are still
+> accepted. A consumer reading the old response field names gets `undefined`: grep of `immistack`, `meru-dashboard` and
+> `governancex` finds neither name (exit 1), so no frontend in this repo is affected; `[UNVERIFIED: any external
+> capture form or integration reading them]`. Not run against production.
 
 Sat uncommitted on branch `phase2/hardening-1` when first written: **126 changed paths** by `git status --short | wc -l`
 on 2026-12-17 (it was 84 at the first count that day; untracked folders count once). This tree passed the code gate (Owen) on 2026-12-17 per the

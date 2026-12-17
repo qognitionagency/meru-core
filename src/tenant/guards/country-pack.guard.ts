@@ -21,11 +21,13 @@ import {
 
 /** Where a guarded CRM route's record type comes from. */
 export const COUNTRY_PACK_RECORD_TYPE = 'meru:countryPackRecordType';
-export type CountryPackRecordTypeSource = 'body' | 'entityParam';
+export type CountryPackRecordTypeSource = 'body' | 'entityParam' | 'importCommit';
 /**
  * On a CRM write: refuse only for a record type some pack of the vertical
  * binds (`stageAttribute`); `body` reads `body.type` (create), `entityParam`
- * reads the stored record's type (`PATCH /crm/entities/:id`).
+ * reads the stored record's type (`PATCH`/`PUT /crm/entities/:id`, convert),
+ * `importCommit` reads the import mapping's `targetEntityType` and only when
+ * `?commit=true` (a dry run writes nothing, so it is a read).
  */
 export const CountryPackRecordType = (source: CountryPackRecordTypeSource) =>
   SetMetadata(COUNTRY_PACK_RECORD_TYPE, source);
@@ -77,6 +79,10 @@ export class CountryPackGuard implements CanActivate {
       COUNTRY_PACK_RECORD_TYPE,
       context.getHandler(),
     );
+    // An import dry run writes nothing: a read, never guarded, nothing read.
+    if (source === 'importCommit' && String(request.query?.commit) !== 'true') {
+      return true;
+    }
 
     let refuse: boolean;
     try {
@@ -120,20 +126,54 @@ export class CountryPackGuard implements CanActivate {
   private async shouldRefuse(
     tenantId: string,
     source: CountryPackRecordTypeSource | undefined,
-    request: { body?: Record<string, unknown>; params?: Record<string, string> },
+    request: {
+      body?: Record<string, unknown>;
+      params?: Record<string, string>;
+      query?: Record<string, unknown>;
+    },
   ): Promise<boolean> {
     const manager = this.dataSource.manager;
     const firm = await firmCountryPackState(manager, tenantId);
     if (!firm || firm.state !== 'missing') return false;
     const { boundTypes } = await verticalPackSummary(manager, firm.vertical);
     if (!source) return boundTypes.size > 0;
+    if (source === 'importCommit') {
+      const types = await this.importTargetTypes(firm.vertical, request.params?.mappingKey);
+      return types.some((t) => boundTypes.has(t));
+    }
     const type = await this.recordType(tenantId, source, request);
     return !!type && boundTypes.has(type);
   }
 
+  /**
+   * The entity types an import mapping writes, across the vertical's active
+   * packs (an unpinned firm's import resolves from them). Pack data, not
+   * tenant data: no tenant predicate applies (`config_packs` is platform
+   * data, read here under the guard's `runAsSystem`). Only the one jsonb
+   * path is selected, never the schema.
+   */
+  private async importTargetTypes(
+    vertical: string,
+    mappingKey: string | undefined,
+  ): Promise<string[]> {
+    if (!mappingKey) return [];
+    const rows: Array<{ type: string | null }> = await this.dataSource.manager.query(
+      `/* country-pack:import */
+       SELECT DISTINCT m->>'targetEntityType' AS type
+       FROM config_packs p
+       CROSS JOIN LATERAL jsonb_array_elements(
+         CASE WHEN jsonb_typeof(p.schema->'importMappings') = 'array'
+              THEN p.schema->'importMappings' ELSE '[]'::jsonb END
+       ) m
+       WHERE p.vertical = $1 AND p."isActive" = true AND m->>'key' = $2`,
+      [vertical, mappingKey],
+    );
+    return rows.map((r) => r.type).filter((t): t is string => typeof t === 'string');
+  }
+
   private async recordType(
     tenantId: string,
-    source: CountryPackRecordTypeSource,
+    source: 'body' | 'entityParam',
     request: { body?: Record<string, unknown>; params?: Record<string, string> },
   ): Promise<string | null> {
     if (source === 'body') {

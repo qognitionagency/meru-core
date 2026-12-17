@@ -56,6 +56,7 @@ import { DismissVacAlertDto } from './dto/dismiss-vac-alert.dto';
 import { RecordCardAuthorityDto } from './dto/record-card-authority.dto';
 import { RevokeCardAuthorityDto } from './dto/revoke-card-authority.dto';
 import { CountryPackGuard, CountryPackRecordType } from '../tenant/guards/country-pack.guard';
+import { NotUnderGrant } from '../iam/guards/not-under-grant.guard';
 
 @Controller('crm')
 @ApiTags('crm')
@@ -309,6 +310,7 @@ export class CrmController {
     return paginated(items, total, page, limit);
   }
 
+  @NotUnderGrant()
   @Get('entities/export')
   @UseGuards(AuthGuard('jwt'), PolicyGuard)
   @ApiBearerAuth('JWT-auth')
@@ -472,7 +474,8 @@ export class CrmController {
   }
 
   @Post('entities/:id/convert')
-  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @UseGuards(AuthGuard('jwt'), PolicyGuard, CountryPackGuard)
+  @CountryPackRecordType('entityParam')
   @ApiBearerAuth('JWT-auth')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -523,7 +526,10 @@ export class CrmController {
   // `@Patch()` on one method registers only one verb, because both write the
   // same metadata key.
   @Put('entities/:id')
-  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  // Same guard as PATCH (Anton, 2026-12-17): this handler calls
+  // `updateEntity` directly, so PATCH's route guards never ran for it.
+  @UseGuards(AuthGuard('jwt'), PolicyGuard, CountryPackGuard)
+  @CountryPackRecordType('entityParam')
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Update a CRM entity (alias of PATCH)' })
   @ApiParam({ name: 'id', format: 'uuid' })

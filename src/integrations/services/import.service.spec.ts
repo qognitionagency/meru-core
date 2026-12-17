@@ -41,7 +41,7 @@ describe('ImportService', () => {
   };
 
   const packs = { list: jest.fn().mockResolvedValue([mapping]) };
-  const service = new ImportService(entities as any, packs as any);
+  const service = new ImportService(entities as any, packs as any, { indexEntityData: async () => undefined } as any);
 
   beforeEach(() => {
     matchEmail = null;
@@ -153,7 +153,7 @@ describe('ImportService — xlsx', () => {
     update: jest.fn(),
   };
   const packs = { list: jest.fn().mockResolvedValue([mapping]) };
-  const service = new ImportService(entities as any, packs as any);
+  const service = new ImportService(entities as any, packs as any, { indexEntityData: async () => undefined } as any);
 
   const workbook = async (rows: unknown[][]): Promise<Buffer> => {
     const wb = new ExcelJS.Workbook();

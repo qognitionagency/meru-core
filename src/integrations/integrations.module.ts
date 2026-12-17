@@ -16,6 +16,7 @@ import { IntegrationsService } from './integrations.service';
 import { VesselService } from './services/vessel.service';
 import { TradeService } from './services/trade.service';
 import { ImportService } from './services/import.service';
+import { SearchModule } from '../search/search.module';
 import { AisIngestService } from './services/ais-ingest.service';
 import { VesselPosition } from './entities/vessel-position.entity';
 import { TenantConnector } from './entities/tenant-connector.entity';
@@ -48,6 +49,10 @@ import { AiModule } from '../ai/ai.module';
       TenantConnector,
     ]),
     IamModule,
+    // ImportService indexes imported records through SearchService, the same
+    // call CRM create and convert make. SearchModule imports only TypeORM,
+    // CoreModule and the ES core module, so this adds no cycle.
+    SearchModule,
     // VesselTrackingEngine and ScreeningEngine (CLAUDE.md §3.2, §3.4).
     // forwardRef on BOTH sides: AiModule now imports this module back, because
     // per-tenant AI provider credentials live in the connector registry. A Nest

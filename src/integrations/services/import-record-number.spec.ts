@@ -55,7 +55,7 @@ describe('ImportService — record numbering', () => {
     };
 
     const packs = { list: jest.fn().mockResolvedValue([mapping]) };
-    const service = new ImportService(entities as any, packs as any);
+    const service = new ImportService(entities as any, packs as any, { indexEntityData: async () => undefined } as any);
     return { service, saved, claims, entities };
   }
 

@@ -8,6 +8,17 @@ import {
 } from '../../crm/entities/universal-entity.entity';
 import { VerticalPackService } from '../../tenant/services/vertical-pack.service';
 import { claimRecordNumber, seriesFor } from '../../crm/record-identity';
+import {
+  PackEntityTypeFields,
+  RouteOwnedField,
+  firstRouteOwnedIn,
+  routeOwnedFields,
+  routeOwnedRefusal,
+  routeOwnedViolationOnCreate,
+  withRouteOwnedDefaults,
+} from '../../crm/pack-field-locks';
+import { toCountryIso2 } from './country-iso2';
+import { SearchService } from '../../search/search.service';
 
 /** One `importMappings[]` entry, as the pack declares it. */
 export interface ImportMappingDefinition {
@@ -56,7 +67,14 @@ export interface ImportPlan {
   /** Mapped columns that the file does not contain. */
   missingColumns: string[];
   rows: RowPlan[];
-  committed?: { created: number; updated: number; failed: number };
+  committed?: {
+    created: number;
+    updated: number;
+    failed: number;
+    /** Rows written but not indexed for search; the records exist. */
+    indexFailed: number;
+    indexFailedRows: number[];
+  };
 }
 
 /** What `run()` accepts: CSV text, or a typed file with its bytes. */
@@ -90,6 +108,9 @@ export class ImportService {
     @InjectRepository(UniversalEntity)
     private readonly entities: Repository<UniversalEntity>,
     private readonly packs: VerticalPackService,
+    // Owen, before `main`: create and convert index for search, import did
+    // not. The same `indexEntityData` call, not a second implementation.
+    private readonly search: SearchService,
   ) {}
 
   /** Every mapping the caller's vertical declares, for a UI that offers a choice. */
@@ -122,6 +143,21 @@ export class ImportService {
           : `No import mapping '${mappingKey}' — this vertical's config pack declares none`,
       );
     }
+
+    // Owen's re-gate, item 2, amended by the coordinator's item 4
+    // (2026-12-17): keys the pack reserves for a dedicated route
+    // (`lockedWhen: true` — on the immigration `case`, the VAC keys). A row
+    // that CREATES may carry one only at the pack's declared `default`, and
+    // gets the default when it leaves the key out; a row that UPDATES may
+    // not carry one at all, since even the default would undo what the route
+    // wrote. Decided per row in `planRow`, so a dry run shows exactly what a
+    // commit would refuse. Same declaration and wording as PATCH and create;
+    // GRC types declare none and are untouched. Reads only the caller's pack
+    // section — no tenant data.
+    const owned = routeOwnedFields(
+      await this.packs.list<PackEntityTypeFields>(vertical, 'entityTypes'),
+      mapping.targetEntityType,
+    );
 
     // One pipeline. The parser is the only thing a file format changes; the
     // map → dry-run diff → commit below never learns which it was.
@@ -156,6 +192,14 @@ export class ImportService {
       rows: [],
     };
 
+    // Simulation finding 3: hand entry refuses an email the tenant already
+    // holds, but two rows of ONE file carrying the same email were both
+    // imported (both planned as creates against an empty match). The first
+    // occurrence stands; every later one is a skip with an error, in the dry
+    // run as well as the commit. Compared case-insensitively, after the
+    // mapping's own transform. In-memory over the caller's own file only.
+    const firstRowForEmail = new Map<string, number>();
+
     for (const [index, cells] of dataRows.entries()) {
       const rowPlan = await this.planRow(
         tenantId,
@@ -163,7 +207,24 @@ export class ImportService {
         header,
         cells,
         index + 2, // +1 for zero-index, +1 for the header line
+        owned,
       );
+      const email =
+        typeof rowPlan.values.email === 'string'
+          ? rowPlan.values.email.trim().toLowerCase()
+          : '';
+      if (email && rowPlan.action !== 'skip') {
+        const first = firstRowForEmail.get(email);
+        if (first !== undefined) {
+          rowPlan.action = 'skip';
+          delete rowPlan.matchedId;
+          rowPlan.errors.push(
+            `This email already appears on row ${first} of this file; only the first occurrence is imported.`,
+          );
+        } else {
+          firstRowForEmail.set(email, rowPlan.row);
+        }
+      }
       plan.rows.push(rowPlan);
       if (rowPlan.action === 'create') plan.creates++;
       else if (rowPlan.action === 'update') plan.updates++;
@@ -172,7 +233,7 @@ export class ImportService {
 
     if (!options.commit) return plan;
 
-    plan.committed = await this.commit(tenantId, mapping, plan);
+    plan.committed = await this.commit(tenantId, mapping, plan, owned);
     return plan;
   }
 
@@ -182,6 +243,7 @@ export class ImportService {
     header: string[],
     cells: string[],
     rowNumber: number,
+    owned: RouteOwnedField[] = [],
   ): Promise<RowPlan> {
     const values: Record<string, unknown> = {};
     const errors: string[] = [];
@@ -205,6 +267,22 @@ export class ImportService {
     }
 
     const match = await this.findExisting(tenantId, mapping, values);
+
+    if (owned.length) {
+      const { attributes } = ImportService.split(values);
+      const refused = match
+        ? firstRouteOwnedIn(owned, attributes)
+        : routeOwnedViolationOnCreate(owned, attributes);
+      if (refused) {
+        return {
+          row: rowNumber,
+          action: 'skip',
+          matchedId: match?.id,
+          values,
+          errors: [routeOwnedRefusal(refused.label)],
+        };
+      }
+    }
 
     return {
       row: rowNumber,
@@ -257,10 +335,32 @@ export class ImportService {
     tenantId: string,
     mapping: ImportMappingDefinition,
     plan: ImportPlan,
-  ): Promise<{ created: number; updated: number; failed: number }> {
+    owned: RouteOwnedField[] = [],
+  ): Promise<NonNullable<ImportPlan['committed']>> {
     let created = 0;
     let updated = 0;
     let failed = 0;
+    const indexFailedRows: number[] = [];
+
+    // Same call `CrmService.createEntity` and `convertEntity` make. Awaited
+    // here, unlike there, so a failure can be counted and reported; it never
+    // fails the row, because the record is already written.
+    //
+    // Tenant scope: the indexed row is the one just written under the
+    // caller's own `tenantId` (JWT, never the file), and `indexEntityData`
+    // writes `search_index` under that `tenantId`; its RLS policy's WITH
+    // CHECK refuses any other tenant.
+    const index = async (rowNumber: number, entity: Partial<UniversalEntity>) => {
+      try {
+        await this.search.indexEntityData(entity);
+      } catch (err) {
+        indexFailedRows.push(rowNumber);
+        this.logger.error(
+          `Import row ${rowNumber} written but not indexed for search: ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
+    };
 
     for (const row of plan.rows) {
       if (row.action === 'skip') continue;
@@ -276,19 +376,18 @@ export class ImportService {
             failed++;
             continue;
           }
-          await this.entities.update(
-            { id: row.matchedId, tenantId },
-            {
-              ...columns,
-              // Merge, never replace: an import that carries three columns must
-              // not erase the twenty fields it says nothing about.
-              verticalAttributes: {
-                ...(existing.verticalAttributes ?? {}),
-                ...attributes,
-              },
+          const merged = {
+            ...columns,
+            // Merge, never replace: an import that carries three columns must
+            // not erase the twenty fields it says nothing about.
+            verticalAttributes: {
+              ...(existing.verticalAttributes ?? {}),
+              ...attributes,
             },
-          );
+          };
+          await this.entities.update({ id: row.matchedId, tenantId }, merged);
           updated++;
+          await index(row.row, { ...existing, ...merged, id: row.matchedId, tenantId });
         } else {
           // ADR 0010. Import is the THIRD producer of person/organization
           // rows, alongside `CrmService.createEntity` and `convertEntity`,
@@ -315,16 +414,22 @@ export class ImportService {
             ? await claimRecordNumber(this.entities.manager, tenantId, series)
             : null;
 
-          await this.entities.save(
+          const saved = await this.entities.save(
             this.entities.create({
               tenantId,
               type: mapping.targetEntityType as EntityType,
               ...columns,
               recordNumber,
-              verticalAttributes: attributes,
+              // A created record starts at the pack's declared default for
+              // each route-owned key the file left out (item 4); `planRow`
+              // has already refused any other value.
+              verticalAttributes: owned.length
+                ? withRouteOwnedDefaults(owned, attributes)
+                : attributes,
             }),
           );
           created++;
+          await index(row.row, saved);
         }
       } catch (err) {
         row.errors.push(
@@ -338,7 +443,13 @@ export class ImportService {
       `Import '${mapping.key}' committed for tenant ${tenantId}: ` +
         `${created} created, ${updated} updated, ${failed} failed`,
     );
-    return { created, updated, failed };
+    return {
+      created,
+      updated,
+      failed,
+      indexFailed: indexFailedRows.length,
+      indexFailedRows,
+    };
   }
 
   /** Entity columns a mapping may target directly; everything else is jsonb. */
@@ -381,7 +492,9 @@ export class ImportService {
       case 'uppercase':
         return value.toUpperCase();
       case 'country_iso2':
-        return value.trim().toUpperCase().slice(0, 2);
+        // Mapped, or kept as written. Never cut to two letters (simulation
+        // finding 3): see `country-iso2.ts`.
+        return toCountryIso2(value);
       case 'phone_e164': {
         const digits = value.replace(/[^\d+]/g, '');
         return digits.startsWith('+') ? digits : `+${digits}`;

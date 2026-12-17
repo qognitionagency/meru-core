@@ -8,6 +8,7 @@ import {
   type ConfigPackDefinition,
 } from '../../../packages/config-packs/_schema/pack.schema';
 import { ConfigPack } from '../entities/config-pack.entity';
+import { forgetVerticalPackSummaries } from './country-pack';
 import { TenantContext } from '../../core/tenancy/tenant-context';
 
 /** What one load pass did, per pack and in aggregate. */
@@ -103,9 +104,12 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
     // writable only under an RLS bypass (see AddTenantRowLevelSecurity's
     // platform_global_write policy). Seeding has no tenant, so the whole pass
     // runs as system or every write is rejected by the policy.
-    return TenantContext.runAsSystem('load config packs from disk', () =>
+    const report = await TenantContext.runAsSystem('load config packs from disk', () =>
       this.loadAll(),
     );
+    // ADR 0037 D3: the guard's per-vertical pack summaries are stale now.
+    forgetVerticalPackSummaries();
+    return report;
   }
 
   /**
@@ -419,6 +423,39 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
     return order.map((id) => byIdentity.get(id));
   }
 
+  /**
+   * ADR 0037 §4 stage 1: overlays that claim the same (vertical, country),
+   * keyed by code, each with the message naming all of them. The vertical of
+   * an overlay that omits it is its base's (`extends`).
+   */
+  static duplicateCountryOverlays(
+    raws: Array<Record<string, unknown>>,
+  ): Map<string, string> {
+    const byCode = new Map(raws.map((r) => [r.code as string, r]));
+    const verticalOf = (r: Record<string, unknown>, depth = 0): string | null => {
+      if (typeof r.vertical === 'string') return r.vertical;
+      const base = typeof r.extends === 'string' ? byCode.get(r.extends) : undefined;
+      return base && depth < 5 ? verticalOf(base, depth + 1) : null;
+    };
+    const groups = new Map<string, string[]>();
+    for (const r of raws) {
+      if (typeof r.code !== 'string' || typeof r.country !== 'string' || !r.country) continue;
+      const key = `${verticalOf(r)}:${r.country}`;
+      groups.set(key, [...(groups.get(key) ?? []), r.code]);
+    }
+    const out = new Map<string, string>();
+    for (const [key, codes] of groups) {
+      if (codes.length < 2) continue;
+      const [vertical, country] = key.split(':');
+      const message =
+        `two or more country packs claim (${vertical}, ${country}): ` +
+        `${[...codes].sort().join(', ')}. A firm's country must name exactly one; ` +
+        'none of them is loaded or upgraded (ADR 0037).';
+      for (const code of codes) out.set(code, message);
+    }
+    return out;
+  }
+
   private async loadAll(): Promise<ConfigPackLoadReport> {
     const files = this.findPackFiles(this.packsDir);
 
@@ -450,9 +487,21 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
       }
     }
 
+    // ADR 0037: a firm's country names exactly one overlay of its vertical,
+    // so two overlays claiming one (vertical, country) are both refused.
+    const duplicates = ConfigPackLoaderService.duplicateCountryOverlays([
+      ...rawByCode.values(),
+    ]);
+
     for (const file of files) {
       try {
         const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        const duplicate =
+          typeof raw?.code === 'string' ? duplicates.get(raw.code) : undefined;
+        if (duplicate) {
+          report.errors.push(`${file}: ${duplicate}`);
+          continue;
+        }
         const resolved = this.resolveInheritance(raw, rawByCode, report);
         const result = safeValidateConfigPack(resolved);
 

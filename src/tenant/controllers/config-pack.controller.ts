@@ -267,20 +267,30 @@ export class ConfigPackController {
   @Post('pin/:tenantId')
   @Roles('platform_admin')
   @ApiOperation({
-    summary: 'Pin a config pack version to a tenant',
+    summary: "Pin a firm to a config pack (its country pack)",
     description:
-      'Version-pins a tenant so pack updates do not silently change its ' +
-      'behaviour (CLAUDE.md §5.1).',
+      'Chooses which pack a firm is served (ADR 0037). It does NOT lock a ' +
+      'version: the loader upgrades the pack row in place and the firm is ' +
+      'served the current version; `pinnedVersion` is a label of the version ' +
+      'pinned at the time (ADR 0037 D4). One pin per vertical: pinning a ' +
+      'different pack of the same vertical is 409 MER-RES-0002, so changing a ' +
+      "firm's country is DELETE the old pin, then POST the new one. " +
+      '`pinnedBy` is recorded from the token; a body value is ignored.',
   })
   @ApiParam({ name: 'tenantId', description: 'Tenant UUID' })
   @ApiResponse({ status: 201, description: 'Config pack pinned to tenant' })
+  @ApiResponse({
+    status: 409,
+    description: 'The firm is already pinned to another pack of this vertical (MER-RES-0002)',
+  })
   async pinToTenant(
     @Request() req: AuthenticatedRequest,
     @Param('tenantId') tenantId: string,
     @Body() dto: PinConfigPackDto,
   ) {
+    // `pinnedBy` from the token, never the body (ADR 0037).
     return this.forTenant(req, tenantId, 'Pin config pack', () =>
-      this.configPackService.pinToTenant(tenantId, dto),
+      this.configPackService.pinToTenant(tenantId, dto, req.user.id),
     );
   }
 

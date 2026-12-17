@@ -10,7 +10,14 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ConfigPack } from '../entities/config-pack.entity';
 import { TenantConfigPin } from '../../iam/entities/tenant-config-pin.entity';
+import { Tenant } from '../../iam/entities/tenant.entity';
+import {
+  forgetFirmCountryPack,
+  forgetVerticalPackSummaries,
+  withDerivedCountry,
+} from './country-pack';
 import { AuditService } from '../../audit/audit.service';
+import { MeruErrorCode } from '../../common/types';
 
 // Re-exported from dto/, which holds the decorated classes. These were
 // interfaces declared here, and a controller importing them as types got no
@@ -63,6 +70,7 @@ export class ConfigPackService {
     });
 
     const saved = await this.configPackRepo.save(pack);
+    forgetVerticalPackSummaries(); // ADR 0037 D3 guard cache
     this.logger.log(`Config pack created: ${saved.code} v${saved.version}`);
     return saved;
   }
@@ -137,13 +145,17 @@ export class ConfigPackService {
   async update(id: string, updates: Partial<ConfigPack>): Promise<ConfigPack> {
     const pack = await this.findById(id);
     Object.assign(pack, updates);
-    return this.configPackRepo.save(pack);
+    const saved = await this.configPackRepo.save(pack);
+    forgetVerticalPackSummaries(); // ADR 0037 D3 guard cache
+    return saved;
   }
 
   async deactivate(id: string): Promise<ConfigPack> {
     const pack = await this.findById(id);
     pack.isActive = false;
-    return this.configPackRepo.save(pack);
+    const saved = await this.configPackRepo.save(pack);
+    forgetVerticalPackSummaries(); // ADR 0037 D3 guard cache
+    return saved;
   }
 
   async delete(id: string): Promise<void> {
@@ -161,42 +173,112 @@ export class ConfigPackService {
     }
 
     await this.configPackRepo.remove(pack);
+    forgetVerticalPackSummaries(); // ADR 0037 D3 guard cache
     this.logger.log(`Config pack deleted: ${pack.code}`);
   }
 
   // ========== TENANT PINNING ==========
 
+  /**
+   * Pin a pack to a firm (ADR 0037). Its country is the single record of the
+   * firm's country.
+   *
+   * - `pinnedBy` is the acting user from the token (`actorId`). A body
+   *   `pinnedBy` is accepted for compatibility and ignored: it was whatever
+   *   the caller typed.
+   * - One pin per vertical: a pin to a different pack of the same vertical
+   *   is 409 `MER-RES-0002`. Changing a firm's country is unpin, then pin.
+   * - `pinnedVersion` is a label (ADR 0037 D4): the pack row is upgraded in
+   *   place by the loader and the firm is served the current version.
+   * - `country:XX` in a stored module list is re-derived from the pin, in
+   *   the same transaction as the pin.
+   *
+   * Tenant scope: every read and write names `tenantId`. The controller runs
+   * this on the caller's own binding, or for another tenant inside
+   * `runAsGod` (platform_admin), which writes the CRITICAL row first.
+   */
   async pinToTenant(
     tenantId: string,
     dto: PinConfigPackDto,
+    actorId?: string,
   ): Promise<TenantConfigPin> {
-    await this.findById(dto.configPackId);
+    const pack = await this.findById(dto.configPackId);
+    const pinnedBy = (actorId ?? null) as string;
 
-    // Check if already pinned
-    const existing = await this.pinRepo.findOne({
-      where: { tenantId, configPackId: dto.configPackId },
+    const saved = await this.pinRepo.manager.transaction(async (manager) => {
+      // Lock the firm's row first (SELECT ... FOR UPDATE). Two pins of
+      // different packs for one firm at the same moment would otherwise both
+      // read "no pin" and both insert: the unique index is per (tenant, pack),
+      // not per vertical. The second now waits for the first to commit, then
+      // reads its pin and is refused below (Owen's gate, 2026-12-17).
+      const tenant = await manager
+        .createQueryBuilder(Tenant, 't')
+        .setLock('pessimistic_write')
+        .where('t.id = :tenantId', { tenantId })
+        .getOne();
+      const pins = manager.getRepository(TenantConfigPin);
+      const current = await pins.find({
+        where: { tenantId },
+        relations: ['configPack'],
+      });
+      const conflicting = current.filter(
+        (p) =>
+          p.configPackId !== pack.id && p.configPack?.vertical === pack.vertical,
+      );
+      if (conflicting.length) {
+        throw new ConflictException({
+          code: MeruErrorCode.RESOURCE_ALREADY_EXISTS,
+          message:
+            `This firm is already pinned to ${conflicting.map((p) => p.configPack.code).join(', ')}. ` +
+            'Remove that pin first; a firm has one country pack per vertical.',
+          details: {
+            tenantId,
+            requested: pack.code,
+            pinned: conflicting.map((p) => ({
+              configPackId: p.configPackId,
+              code: p.configPack.code,
+            })),
+          },
+        });
+      }
+
+      const existing = current.find((p) => p.configPackId === pack.id);
+      const pin = existing
+        ? Object.assign(existing, {
+            pinnedVersion: dto.pinnedVersion,
+            overrides: dto.overrides || existing.overrides,
+            pinnedBy,
+            pinnedAt: new Date(),
+          })
+        : pins.create({
+            tenantId,
+            configPackId: pack.id,
+            pinnedVersion: dto.pinnedVersion,
+            pinnedBy,
+            overrides: dto.overrides || {},
+          });
+      if (existing) delete (pin as Partial<TenantConfigPin>).configPack;
+      const saved = await pins.save(pin);
+
+      const country = (pack.schema as { country?: unknown } | null)?.country;
+      if (typeof country === 'string' && country) {
+        const modules = (tenant?.settings as { modules?: unknown } | null)?.modules;
+        if (tenant && Array.isArray(modules)) {
+          tenant.settings = {
+            ...(tenant.settings ?? {}),
+            modules: withDerivedCountry(modules as string[], country),
+          } as never;
+          await manager.save(Tenant, tenant);
+        }
+      }
+
+      this.logger.log(
+        `Config pack ${pack.code} pinned to tenant ${tenantId} (label v${dto.pinnedVersion})`,
+      );
+      return saved;
     });
-
-    if (existing) {
-      existing.pinnedVersion = dto.pinnedVersion;
-      existing.overrides = dto.overrides || existing.overrides;
-      existing.pinnedBy = dto.pinnedBy;
-      existing.pinnedAt = new Date();
-      return this.pinRepo.save(existing);
-    }
-
-    const pin = this.pinRepo.create({
-      tenantId,
-      configPackId: dto.configPackId,
-      pinnedVersion: dto.pinnedVersion,
-      pinnedBy: dto.pinnedBy,
-      overrides: dto.overrides || {},
-    });
-
-    const saved = await this.pinRepo.save(pin);
-    this.logger.log(
-      `Config pack pinned to tenant ${tenantId}: v${dto.pinnedVersion}`,
-    );
+    // The guard's cached state for this firm, in this process (ADR 0037 D3).
+    forgetFirmCountryPack(tenantId);
     return saved;
   }
 
@@ -210,6 +292,9 @@ export class ConfigPackService {
     }
 
     await this.pinRepo.remove(pin);
+    // The guard's cached "pinned" for this firm ends now in this process; in
+    // another process within FIRM_STATE_TTL_MS (ADR 0037 D3).
+    forgetFirmCountryPack(tenantId);
     this.logger.log(`Config pack unpinned from tenant ${tenantId}`);
   }
 

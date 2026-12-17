@@ -87,14 +87,25 @@ export class PinConfigPackDto {
   @IsUUID()
   configPackId: string;
 
-  @ApiProperty({ example: '1.0.0', description: 'Version to lock the tenant to' })
+  @ApiProperty({
+    example: '1.0.0',
+    description:
+      'A label: the version pinned at the time. It does not lock the firm to ' +
+      'that version; the firm is served the pack row as it is now (ADR 0037 D4).',
+  })
   @IsSemVer({ message: 'pinnedVersion must be semver, e.g. 1.0.0' })
   pinnedVersion: string;
 
-  @ApiProperty({ description: 'User id recorded as having pinned this' })
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'Ignored. Accepted so existing callers keep working; who pinned the firm ' +
+      'is recorded from the signed-in user (ADR 0037).',
+  })
+  @IsOptional()
   @IsString()
   @MaxLength(100)
-  pinnedBy: string;
+  pinnedBy?: string;
 
   @ApiPropertyOptional({
     description: 'Tenant-specific overrides merged over the pack.',

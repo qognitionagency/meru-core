@@ -14,6 +14,8 @@ import { User } from './user.entity';
 
 @Entity('tenant_config_pins')
 @Index(['tenantId'])
+// ADR 0037 M-0037a (migration 1757600000000): one row per (tenant, pack).
+@Index('UQ_tenant_config_pins_tenant_pack', ['tenantId', 'configPackId'], { unique: true })
 export class TenantConfigPin {
   @PrimaryGeneratedColumn('uuid')
   id!: string;

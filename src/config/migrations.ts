@@ -50,6 +50,7 @@ import { AddJobRunScope1757200000000 } from '../migrations/1757200000000-AddJobR
 import { AddDocumentReviewStatus1757300000000 } from '../migrations/1757300000000-AddDocumentReviewStatus';
 import { NullDocumentVersionEncryptionKeys1757400000000 } from '../migrations/1757400000000-NullDocumentVersionEncryptionKeys';
 import { AddAuthAttempts1757500000000 } from '../migrations/1757500000000-AddAuthAttempts';
+import { AddTenantConfigPinUnique1757600000000 } from '../migrations/1757600000000-AddTenantConfigPinUnique';
 
 /**
  * Every migration, bundled. The Vercel serverless bundle cannot glob the
@@ -153,4 +154,8 @@ export const ALL_MIGRATIONS = [
   // Registered in the same change as the migration file, per this array's
   // standing instruction. NOT YET APPLIED anywhere.
   AddAuthAttempts1757500000000,
+  // ADR 0037 M-0037a: one pin row per (tenant, pack). Index only; the entity
+  // carries the same index for the empty-database bootstrap. Registered in the
+  // same change as the migration file. NOT YET APPLIED anywhere.
+  AddTenantConfigPinUnique1757600000000,
 ];

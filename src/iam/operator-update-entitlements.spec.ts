@@ -25,7 +25,8 @@ describe('TenantProvisioningService.updateEntitlementsAsOperator', () => {
     getRepository: () => ({ find: jest.fn().mockResolvedValue([]) }),
     // ADR 0037: the country rule reads the tenant's pin and the vertical's
     // packs. None here, so the firm is unpinned and the old behaviour holds.
-    manager: { find: jest.fn().mockResolvedValue([]) },
+    // No tenant row through the lean read either: unpinned, nothing derived.
+    manager: { find: jest.fn().mockResolvedValue([]), query: jest.fn().mockResolvedValue([]) },
   };
 
   const make = () =>

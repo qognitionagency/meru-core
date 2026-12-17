@@ -203,6 +203,8 @@ export interface VerticalPackSummary {
 export interface FirmCountryPack {
   state: CountryPackState['state'];
   vertical: string;
+  /** The pinned pack's country; null unless `pinned` to an overlay. */
+  country: string | null;
 }
 
 const verticalSummaries = new Map<string, { summary: VerticalPackSummary; expires: number }>();
@@ -309,14 +311,16 @@ export async function firmCountryPackState(
     [tenantId],
   );
   const summary = await verticalPackSummary(manager, vertical);
-  const packIds = new Set(summary.packs.map((p) => p.id));
 
-  const state: FirmCountryPack['state'] = pins.some((p) => packIds.has(p.configPackId))
+  const pinnedPack = summary.packs.find((p) =>
+    pins.some((pin) => pin.configPackId === p.id),
+  );
+  const state: FirmCountryPack['state'] = pinnedPack
     ? 'pinned'
     : decision === 'none' || !summary.countries.length
       ? 'none'
       : 'missing';
-  const firm = { state, vertical };
+  const firm = { state, vertical, country: pinnedPack?.country ?? null };
   if (state !== 'missing') {
     firmStates.set(tenantId, { firm, expires: Date.now() + FIRM_STATE_TTL_MS });
   }

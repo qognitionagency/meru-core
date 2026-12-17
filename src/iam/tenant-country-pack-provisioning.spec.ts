@@ -346,6 +346,18 @@ describe('ADR 0037: country entries cannot be changed through entitlements', () 
         return [];
       }),
     };
+    // getEntitlements' lean read (derived country): same pin, same packs.
+    (manager as any).query = jest.fn(async (q: string, params: any[]) => {
+      const tag = /country-pack:(\w+)/.exec(q)?.[1];
+      if (tag === 'tenant') return [{ vertical: tenant.vertical, decision: null }];
+      if (tag === 'pins') return pins.map((p) => ({ configPackId: p.configPackId }));
+      if (tag === 'packs')
+        return packs.filter((p) => p.vertical === params[0] && p.isActive).map((p) => ({
+          id: p.id, code: p.code, version: p.version, country: p.schema?.country ?? null, boundTypes: [],
+        }));
+      throw new Error(`unexpected SQL ${q}`);
+    });
+    jest.requireActual('../tenant/services/country-pack').forgetAllCountryPackCaches();
     const dataSource = { manager, getRepository: () => ({ find: async () => [] }) };
     const service = new TenantProvisioningService(
       tenantRepo as never, undefined as never, undefined as never, undefined as never,
@@ -962,5 +974,65 @@ describe('ADR 0037: concurrent pins keep one pin per vertical', () => {
     expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
     const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
     expect((rejected.reason as HttpException).getStatus()).toBe(409);
+  });
+});
+
+/**
+ * Dev browser run (2026-12-17): pinning through POST /config-packs/pin added
+ * `country:XX` only when the firm already stored a module list, while
+ * provisioning with a country always added it. The entitlements a portal
+ * reads now derive the country from the pin, so storage does not matter.
+ */
+describe('ADR 0037: country:XX in entitlements is derived from the pin on every path', () => {
+  const cache = jest.requireActual('../tenant/services/country-pack');
+  const TT = '66666666-6666-4666-8666-666666666666';
+  beforeEach(() => cache.forgetAllCountryPackCaches());
+
+  async function entWorld(opts: { stored?: string[] | null; pinned?: string | null }) {
+    const packs = await shippedPacks();
+    const pinId = opts.pinned ? packs.find((p) => p.code === opts.pinned).id : null;
+    const tenant: any = {
+      id: TT, vertical: 'immigration', plan: TenantPlan.PROFESSIONAL, status: 'trial',
+      settings: opts.stored === null ? {} : { modules: opts.stored ?? ['crm'] },
+    };
+    const manager = {
+      query: jest.fn(async (q: string, params: any[]) => {
+        const tag = /country-pack:(\w+)/.exec(q)?.[1];
+        if (tag === 'tenant') return params[0] === TT ? [{ vertical: 'immigration', decision: null }] : [];
+        if (tag === 'pins') return pinId ? [{ configPackId: pinId }] : [];
+        if (tag === 'packs')
+          return packs.filter((p) => p.vertical === params[0] && p.isActive).map((p) => ({
+            id: p.id, code: p.code, version: p.version, country: p.schema?.country ?? null, boundTypes: [],
+          }));
+        throw new Error(`unexpected SQL ${q}`);
+      }),
+    };
+    const service = new TenantProvisioningService(
+      { findOne: async () => tenant } as never, undefined as never, undefined as never, undefined as never,
+      { manager, getRepository: () => ({ find: async () => [] }) } as never,
+      undefined as never, undefined as never, undefined as never,
+    );
+    return { service };
+  }
+  const countries = (m: string[]) => m.filter((x) => x.startsWith('country:'));
+
+  it('pinned through POST /config-packs/pin with NO stored module list: country:AU (as provisioning gives)', async () => {
+    const w = await entWorld({ stored: null, pinned: 'au-immigration' });
+    expect(countries((await w.service.getEntitlements(TT)).modules)).toEqual(['country:AU']);
+  });
+
+  it('provisioned with country AU (stored list carries country:AU): country:AU', async () => {
+    const w = await entWorld({ stored: ['crm', 'country:AU'], pinned: 'au-immigration' });
+    expect(countries((await w.service.getEntitlements(TT)).modules)).toEqual(['country:AU']);
+  });
+
+  it('a stored country that disagrees with the pin is not shown: the pin wins', async () => {
+    const w = await entWorld({ stored: ['crm', 'country:NZ'], pinned: 'au-immigration' });
+    expect(countries((await w.service.getEntitlements(TT)).modules)).toEqual(['country:AU']);
+  });
+
+  it('unpinned: the stored list as before', async () => {
+    const w = await entWorld({ stored: ['crm', 'country:NZ'], pinned: null });
+    expect(countries((await w.service.getEntitlements(TT)).modules)).toEqual(['country:NZ']);
   });
 });

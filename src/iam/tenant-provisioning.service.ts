@@ -28,6 +28,7 @@ import {
   activeOverlays,
   countryPackEnforcementOn,
   countryPackStates,
+  firmCountryPackState,
   packForCountry,
   stateOfPinned,
   withDerivedCountry,
@@ -1169,12 +1170,24 @@ export class TenantProvisioningService {
       .getRepository(TenantConnector)
       .find({ where: { tenantId, enabled: true } });
 
+    // ADR 0037: a pinned firm's `country:XX` is derived from its pin here, at
+    // read time, so a firm pinned through POST /config-packs/pin reads the
+    // same as one provisioned with a country, whatever its stored list holds.
+    // Tenant scope: `firmCountryPackState` names `tenantId`; it runs on the
+    // caller's binding (own tenant, or the operator route's runAsGod).
+    // Narrow reads, no pack row; cached per firm (see country-pack.ts).
+    const firm = await firmCountryPackState(this.dataSource.manager, tenantId);
+    const base = stored ?? PLAN_MODULES[tenant.plan] ?? CORE_MODULES;
+
     return {
       vertical: tenant.vertical,
       plan: tenant.plan,
       status: tenant.status,
       trialEndsAt: tenant.trialEndsAt ?? null,
-      modules: stored ?? PLAN_MODULES[tenant.plan] ?? CORE_MODULES,
+      modules:
+        firm?.state === 'pinned' && firm.country
+          ? withDerivedCountry(base, firm.country)
+          : base,
       connectors: connectors.map((c) => ({
         adapterCode: c.adapterCode,
         mode: c.mode,

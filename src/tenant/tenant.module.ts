@@ -20,6 +20,14 @@ import { AuditModule } from '../audit/audit.module';
 import { IamModule } from '../iam/iam.module';
 import { VerticalPackModule } from './vertical-pack.module';
 import { PackUiService } from './services/pack-ui.service';
+import { TenantProfile } from './entities/tenant-profile.entity';
+import { TenantOnboarding } from './entities/tenant-onboarding.entity';
+import { TenantProfileService } from './services/tenant-profile.service';
+import { TenantProfileController } from './controllers/tenant-profile.controller';
+import { OnboardingController } from './controllers/onboarding.controller';
+import { OnboardingService } from './onboarding/onboarding.service';
+import { ONBOARDING_STEP_READERS } from './onboarding/onboarding-policy';
+import { ONBOARDING_STEP_READER_CLASSES } from './onboarding/onboarding-step-readers';
 
 // TCM (Tenant Config Management) — CLAUDE.md §2 row 2.
 // Owns: tenant settings, config packs (vertical/country JSON), feature flags,
@@ -33,6 +41,9 @@ import { PackUiService } from './services/pack-ui.service';
       FeatureFlag,
       TenantConfigPin,
       Tenant,
+      // ADR 0035 (M6): firm profile and setup state.
+      TenantProfile,
+      TenantOnboarding,
     ]),
     CoreModule,
     BillingModule,
@@ -49,6 +60,8 @@ import { PackUiService } from './services/pack-ui.service';
     ConfigPackController,
     FeatureFlagController,
     BrandingController,
+    TenantProfileController,
+    OnboardingController,
   ],
   providers: [
     TenantSettingsService,
@@ -57,6 +70,16 @@ import { PackUiService } from './services/pack-ui.service';
     FeatureFlagService,
     BrandingService,
     PackUiService,
+    // ADR 0035 D3/D4: the firm setup wizard. One reader per step key, handed
+    // to OnboardingService as a list.
+    TenantProfileService,
+    ...ONBOARDING_STEP_READER_CLASSES,
+    {
+      provide: ONBOARDING_STEP_READERS,
+      useFactory: (...readers: unknown[]) => readers,
+      inject: ONBOARDING_STEP_READER_CLASSES,
+    },
+    OnboardingService,
   ],
   exports: [
     TenantSettingsService,

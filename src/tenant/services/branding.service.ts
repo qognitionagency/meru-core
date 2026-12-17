@@ -2,6 +2,8 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Tenant } from '../../iam/entities/tenant.entity';
+import { TenantOnboarding } from '../entities/tenant-onboarding.entity';
+import { isOnboardingComplete } from '../onboarding/onboarding-policy';
 import { BrandingDto } from '../dto/branding.dto';
 
 export interface TenantBranding {
@@ -25,6 +27,10 @@ export class BrandingService {
   constructor(
     @InjectRepository(Tenant)
     private readonly tenantRepo: Repository<Tenant>,
+    // ADR 0035 D3: completion through the new wizard. Optional so a caller
+    // built without it reads the legacy flag only, as before.
+    @InjectRepository(TenantOnboarding)
+    private readonly onboardingRepo?: Repository<TenantOnboarding>,
   ) {}
 
   async get(tenantId: string): Promise<TenantBranding> {
@@ -32,6 +38,16 @@ export class BrandingService {
     if (!tenant) throw new BadRequestException('Tenant not found');
 
     const b = (tenant.settings?.branding ?? {}) as Record<string, unknown>;
+    // ADR 0035 D3 compatibility: completed through `POST /tenant/onboarding
+    // /complete` OR the legacy flag. GovX reads this too; a tenant with no
+    // onboarding row reads exactly what it read before. Tenant scope: by the
+    // caller's tenant id, under RLS `tenant_isolation`.
+    const onboarding = this.onboardingRepo
+      ? await this.onboardingRepo.findOne({
+          where: { tenantId },
+          select: ['tenantId', 'completedAt', 'completedViaLegacyFlag'],
+        })
+      : null;
     return {
       logoUrl: (b.logo as string) ?? null,
       faviconUrl: (b.faviconUrl as string) ?? null,
@@ -39,7 +55,7 @@ export class BrandingService {
       accentColor: (b.colors as { secondary?: string } | undefined)?.secondary ?? null,
       displayName: (b.displayName as string) ?? tenant.name,
       timezone: (b.timezone as string) ?? 'UTC',
-      onboardingComplete: (b.onboardingComplete as boolean) ?? false,
+      onboardingComplete: isOnboardingComplete(onboarding, b.onboardingComplete),
     };
   }
 

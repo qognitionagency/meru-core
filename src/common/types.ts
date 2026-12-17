@@ -110,6 +110,12 @@ export enum MeruErrorCode {
    */
   TENANT_SIGNUP_INVITE_INVALID = 'MER-TENANT-0009',
   /**
+   * ADR 0035 D12: HTTP 409 from `POST /tenant/onboarding/complete` while a
+   * step completion requires is not `saved`; `details.steps` names them, read
+   * from `OnboardingService.statusFor`.
+   */
+  TENANT_ONBOARDING_INCOMPLETE = 'MER-TENANT-0014',
+  /**
    * ADR 0037 D3: the firm has no country pack and no operator decision, in a
    * vertical that has country packs, so its record writes are refused while
    * `COUNTRY_PACK_ENFORCEMENT=on`. Reads still work. 0010 to 0015 are claimed
@@ -130,6 +136,13 @@ export enum MeruErrorCode {
    * message names the valid keys and the pack code/version.
    */
   VALIDATION_INVALID_ENUM_VALUE = 'MER-VAL-0006',
+  /**
+   * ADR 0035 D4 (Owen 2026-12-18): a document template needs a fact about the
+   * firm itself (a saved registration, a yes to a `requiresTrue` question)
+   * that the firm has not given. `details.facts[]` names each one by a
+   * neutral `reason`. `DocumentGenerationService.generate`.
+   */
+  DOCUMENT_FIRM_FACTS_MISSING = 'MER-VAL-0007',
 
   // Resource (MER-RES-xxxx)
   RESOURCE_NOT_FOUND = 'MER-RES-0001',
@@ -142,6 +155,13 @@ export enum MeruErrorCode {
    * are outstanding (or its client is not linked). `PaymentGateService`.
    */
   PAYMENT_GATE_BLOCKED = 'MER-RES-0006',
+  /**
+   * A document template requires a firm registration that it never prints, so
+   * the document would claim a status it cannot show (Owen 2026-12-18, interim
+   * until Kyle rules how a registration is printed). An authoring fault in the
+   * pack, not something the firm can fix. `DocumentGenerationService.generate`.
+   */
+  DOCUMENT_TEMPLATE_NOT_PRINTED = 'MER-RES-0007',
 
   // Rate Limiting (MER-RATE-xxxx)
   RATE_LIMIT_EXCEEDED = 'MER-RATE-0001',

@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { ServiceUnavailableException } from '@nestjs/common';
+import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import type { Repository } from 'typeorm';
 import { StorageDriverRegistry } from './storage-driver.registry';
 import { S3StorageProvider } from './providers/s3.provider';
@@ -48,14 +48,33 @@ describe('StorageDriverRegistry', () => {
     expect(registry.default).toBeNull();
   });
 
-  it('forTenant refuses immediately, naming the missing variables, when AWS_REGION is the only AWS var set', async () => {
+  // Dev browser run (2026-12-17): a firm user uploading a document was shown
+  // the platform's environment variable names. The response is now plain;
+  // the names go to the log (and the operator-only capability report).
+  it('forTenant refuses immediately with a plain 503; the variable names go to the log only', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     const registry = buildRegistry({ AWS_REGION: 'ap-southeast-1' });
-    await expect(registry.forTenant('tenant-1')).rejects.toThrow(
-      ServiceUnavailableException,
-    );
-    await expect(registry.forTenant('tenant-1')).rejects.toThrow(
-      /SUPABASE_URL|AWS_/,
-    );
+    const e = await registry.forTenant('tenant-1').catch((x) => x);
+    expect(e).toBeInstanceOf(ServiceUnavailableException);
+    const body = (e as ServiceUnavailableException).getResponse() as any;
+    expect(body).toMatchObject({
+      code: 'MER-SRV-0002',
+      message: 'Document storage is not available right now. Please try again later or contact your administrator.',
+    });
+    expect(JSON.stringify(body)).not.toMatch(/SUPABASE|AWS_|STORAGE_PROVIDER/);
+    expect(error.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/SUPABASE_URL[\s\S]*AWS_ACCESS_KEY_ID/);
+    jest.restoreAllMocks();
+  });
+
+  it('forFile names no variable either', async () => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const registry = buildRegistry({});
+    const e = (() => { try { registry.forFile('supabase'); } catch (x) { return x; } })();
+    expect(e).toBeInstanceOf(ServiceUnavailableException);
+    expect(JSON.stringify((e as ServiceUnavailableException).getResponse())).not.toMatch(/SUPABASE|AWS_|STORAGE_PROVIDER/);
+    jest.restoreAllMocks();
   });
 
   it('registers S3 once the full credential trio is present, region alone is not enough', () => {

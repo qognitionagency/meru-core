@@ -15,6 +15,7 @@ import {
   StorageProvider,
   STORAGE_DRIVERS,
 } from './interfaces/storage.interface';
+import { MeruErrorCode } from '../common/types';
 
 /**
  * Which object store holds which bytes.
@@ -121,11 +122,20 @@ export class StorageDriverRegistry {
       );
     }
     if (!this.defaultKind) {
-      throw new ServiceUnavailableException(
-        'Object storage is not configured. Set SUPABASE_URL and ' +
-          'SUPABASE_SERVICE_ROLE_KEY, or the AWS_* trio (and STORAGE_PROVIDER ' +
-          'when more than one driver is present).',
+      // The variable names are for the operator: in the log here and in
+      // `GET /health/capabilities` (platform_admin). A firm user gets a plain
+      // message; the platform's configuration is not theirs to read or fix.
+      this.logger.error(
+        `Upload refused for tenant ${tenantId}: object storage is not configured. ` +
+          'Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY, or AWS_ACCESS_KEY_ID + ' +
+          'AWS_SECRET_ACCESS_KEY + AWS_S3_BUCKET (and STORAGE_PROVIDER when more ' +
+          'than one driver is present).',
       );
+      throw new ServiceUnavailableException({
+        code: MeruErrorCode.SERVER_UNAVAILABLE,
+        message:
+          'Document storage is not available right now. Please try again later or contact your administrator.',
+      });
     }
     return this.drivers.get(this.defaultKind)!;
   }

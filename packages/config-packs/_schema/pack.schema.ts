@@ -203,13 +203,17 @@ const DocumentTypeSchema = z.object({
    *
    * Absent means always. This is what makes per-subclass checklists possible
    * without core learning what a subclass is: the pack writes
-   * `{"==": [{"var": "matter.subclass"}, "482"]}` and the generic evaluator in
+   * `{"==": [{"var": "visaSubclass"}, "482"]}` and the generic evaluator in
    * DOC decides. Both packs previously carried one flat list, so a 485 applicant
    * was asked for an employer nomination and a 482 applicant was not asked for
    * evidence of study.
    *
    * Evaluated against the record's `verticalAttributes` plus its top-level
-   * columns, so `matter.subclass`, `status` and `type` are all addressable.
+   * `type` and `status`, so `visaSubclass`, `status` and `type` are all
+   * addressable. Name a field the entity type declares (the loader warns on
+   * one it does not): `matter.subclass` was read by every subclass condition
+   * here and written by nothing, so 13 requirements vanished from every case.
+   * A condition the record cannot answer renders "may apply", never dropped.
    *
    * With no `entityId` on the request there is nothing to evaluate against, and
    * every conditional requirement is reported with `appliesWhen` unresolved

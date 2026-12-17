@@ -2,7 +2,7 @@
   "code": "immigration",
   "name": "Immigration Practice Management",
   "description": "Shared immigration vocabulary — every country overlay inherits this.",
-  "version": "2.14.0",
+  "version": "2.15.0",
   "vertical": "immigration",
   "locales": [
     "en"
@@ -156,7 +156,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "482",
@@ -195,7 +195,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "482",
@@ -216,7 +216,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "482",
@@ -237,7 +237,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "482",
@@ -269,7 +269,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "500"
@@ -300,7 +300,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "500"
@@ -319,7 +319,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "500",
@@ -339,7 +339,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "500"
@@ -360,7 +360,7 @@
           {
             "in": [
               {
-                "var": "matter.subclass"
+                "var": "visaSubclass"
               },
               [
                 "500"
@@ -389,7 +389,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "485"
@@ -408,7 +408,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "485"
@@ -427,7 +427,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "485",
@@ -450,7 +450,7 @@
       "appliesWhen": {
         "in": [
           {
-            "var": "matter.subclass"
+            "var": "visaSubclass"
           },
           [
             "485",
@@ -484,7 +484,7 @@
         "!": {
           "in": [
             {
-              "var": "matter.subclass"
+              "var": "visaSubclass"
             },
             [
               "600"
@@ -519,7 +519,7 @@
         "!": {
           "in": [
             {
-              "var": "matter.subclass"
+              "var": "visaSubclass"
             },
             [
               "600"

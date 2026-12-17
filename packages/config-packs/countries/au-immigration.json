@@ -2,7 +2,7 @@
   "code": "au-immigration",
   "name": "Australian Immigration",
   "description": "Australian Immigration — country overlay on the immigration vertical.",
-  "version": "2.15.0",
+  "version": "2.16.0",
   "vertical": "immigration",
   "country": "AU",
   "extends": "immigration",
@@ -859,9 +859,11 @@
   "documentTemplates": [
     {
       "key": "tax_invoice",
+      "header": "{{tenant.profile.legalName}}  ·  ABN {{tenant.profile.registration.AU-ABN}}  ·  Tax invoice",
       "requires": [
         "client.fullName",
         "paymentsTotal",
+        "tenant.profile.legalName",
         "tenant.profile.registration.AU-ABN"
       ],
       "requiresTrue": [

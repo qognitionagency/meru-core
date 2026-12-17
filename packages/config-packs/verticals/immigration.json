@@ -2,7 +2,7 @@
   "code": "immigration",
   "name": "Immigration Practice Management",
   "description": "Shared immigration vocabulary — every country overlay inherits this.",
-  "version": "2.16.0",
+  "version": "2.17.0",
   "vertical": "immigration",
   "locales": [
     "en"
@@ -3055,6 +3055,9 @@
       "requires": [
         "client.fullName",
         "paymentsTotal"
+      ],
+      "requiresTrue": [
+        "tenant.profile.gstRegistered"
       ],
       "blocks": [
         {

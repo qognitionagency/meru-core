@@ -412,7 +412,8 @@ const EXPECTED: Record<string, { required: boolean; skippable: boolean }> = {
   import: { required: false, skippable: true },
   capture: { required: false, skippable: true },
 };
-const LIFECYCLE = new Set(['then', 'constructor', 'onModuleInit', 'onModuleDestroy']);
+// 'asymmetricMatch': a proxy answering it looks like a Jest matcher, so expect.anything() could never match it.
+const LIFECYCLE = new Set(['then', 'constructor', 'onModuleInit', 'onModuleDestroy', 'asymmetricMatch']);
 const anyDep = (): any =>
   new Proxy(function () {}, {
     get: (_t, p) => (typeof p === 'symbol' || LIFECYCLE.has(p as string) ? undefined : anyDep()),

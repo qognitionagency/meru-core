@@ -295,6 +295,16 @@ export class DocumentHubService {
 
   /**
    * Analyze document with AI
+   *
+   * TODO(ADR 0026 §4, attachment point 3): this is a real, wired extraction
+   * path (called from `form-builder.service.ts` for form-attached documents)
+   * but it is NOT the `POST /documents/:id/analyze` route the ADR names —
+   * that route is `DocumentsService.triggerAIAnalysis`, a stub that extracts
+   * nothing. If this method ever becomes the extraction path the ADR's
+   * attachment point 3 hooks into, run `scanForCardData` on `analysis.result`
+   * BEFORE it is written to `metadataRepo`, store the redacted text, and
+   * redact-and-flag rather than reject — never block an extraction the
+   * client cannot retype.
    */
   async analyzeDocument(
     documentId: string,

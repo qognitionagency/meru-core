@@ -898,6 +898,15 @@ export class DocumentsService {
    *
    * Until then this performs the access check, writes nothing, and reports
    * `analyzed: false` with the reason. The route turns that into a 503.
+   *
+   * TODO(ADR 0026 §4, attachment point 3): once this actually extracts text
+   * and writes `Document.aiAnalysis`, run `scanForCardData` on the extracted
+   * text BEFORE persistence and store the redacted text, never the raw
+   * extraction — redact-and-flag, never reject (unlike comment/thread bodies,
+   * which reject under `mode: 'block'`; extraction has no such distinction,
+   * per ADR 0026 §4). Not wired today because there is nothing real to wire
+   * it into — do not add the scan call without the real extraction landing
+   * first, or it will scan nothing and look done.
    */
   async triggerAIAnalysis(
     documentId: string,

@@ -13,7 +13,14 @@ describe('ThreadService — one conversation per counterparty', () => {
     findAndCount: jest.fn(),
     createQueryBuilder: jest.fn(),
   };
-  const service = new ThreadService(repo as any);
+  // ADR 0026 — `ThreadService` reads the tenant's card-data-guard mode before
+  // every send. `mode: 'off'` matches a non-immigration tenant with no pack
+  // declaring `compliance.cardDataGuard` at all — the pre-ADR-0026 behaviour
+  // this suite is written against.
+  const cardDataGuard = {
+    resolve: jest.fn().mockResolvedValue({ mode: 'off', redactExtraction: false }),
+  };
+  const service = new ThreadService(repo as any, cardDataGuard as any);
 
   beforeEach(() => saved.splice(0));
 

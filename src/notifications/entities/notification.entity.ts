@@ -165,6 +165,12 @@ export class Notification {
     imageUrl?: string;
     tags?: string[];
     customData?: Record<string, any>;
+    /**
+     * ADR 0026 §4 attachment point 2 — set only when the tenant's pack has
+     * `compliance.cardDataGuard.mode` other than `off`. No migration: this is
+     * a sibling addition to the same jsonb `metadata` column, not a new one.
+     */
+    cardGuardScan?: { version: string; ranAt: string; hit: boolean };
   };
 
   @Column({ type: 'jsonb', default: {} })

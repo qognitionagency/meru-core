@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -14,6 +15,9 @@ import {
   NotificationStatus,
   NotificationType,
 } from './entities/notification.entity';
+import { MeruErrorCode } from '../common/types';
+import { scanForCardData } from '../common/card-data-detector';
+import { CardDataGuardService } from '../tenant/services/card-data-guard.service';
 
 export interface ThreadSummary {
   threadKey: string;
@@ -65,6 +69,13 @@ export interface SendIntoThreadInput {
    * message joins the thread staff already correspond with them on.
    */
   asCounterparty?: string | null;
+  /**
+   * The sender's tenant vertical, selecting the pack `cardGuardScan` (ADR
+   * 0026 §4 attachment point 2) reads `compliance.cardDataGuard.mode` from.
+   * Optional, defaulting to `null` (mode `off`), so a call site that predates
+   * this keeps compiling and keeps its behaviour unchanged.
+   */
+  vertical?: string | null;
 }
 
 /**
@@ -92,7 +103,39 @@ export class ThreadService {
   constructor(
     @InjectRepository(Notification)
     private readonly notifications: Repository<Notification>,
+    private readonly cardDataGuard: CardDataGuardService,
   ) {}
+
+  /**
+   * ADR 0026 §4 attachment point 2 — same shape and same "off is a true
+   * no-op" reasoning as `CommentService.cardGuardScan`. Message bodies are
+   * never redacted in storage under `warn` — only flagged, same as comment
+   * bodies (see that file's comment for what IS redacted under `warn`).
+   */
+  private async cardGuardScan(
+    tenantId: string,
+    vertical: string | null | undefined,
+    value: string,
+  ): Promise<{ version: string; ranAt: string; hit: boolean } | null> {
+    const { mode } = await this.cardDataGuard.resolve(tenantId, vertical ?? null);
+    if (mode === 'off') return null;
+
+    const scan = scanForCardData(value);
+    if (scan.hit && mode === 'block') {
+      throw new UnprocessableEntityException({
+        code: MeruErrorCode.VALIDATION_CONSTRAINT,
+        message:
+          'A card-number-like sequence was detected in this message and must ' +
+          'be removed before it can be sent.',
+      });
+    }
+
+    return {
+      version: scan.detectorVersion,
+      ranAt: new Date().toISOString(),
+      hit: scan.hit,
+    };
+  }
 
   /**
    * `channel:counterparty`, lower-cased.
@@ -318,6 +361,20 @@ export class ThreadService {
 
     const isEmail = input.channel === NotificationType.EMAIL;
 
+    // ADR 0026 §4 attachment point 2 — scan BEFORE the row is created or
+    // saved. `mode: 'block'` throws 422 here; nothing below this line runs.
+    const cardGuardScan = await this.cardGuardScan(
+      input.tenantId,
+      input.vertical,
+      input.content,
+    );
+
+    // `cardGuardScan` is server-owned: only the scan above may write it. A
+    // caller-supplied value is dropped in every mode, or under `off` a forged
+    // `{ hit: false }` would be stored as if the guard had run (§7.3).
+    const { cardGuardScan: _callerScan, ...callerMetadata } =
+      input.metadata ?? {};
+
     const notification = this.notifications.create({
       tenantId: input.tenantId,
       type: input.channel,
@@ -342,11 +399,12 @@ export class ThreadService {
       // `metadata` is a typed bag on the entity; anything a caller passes that
       // is not one of its named fields belongs under `customData`.
       metadata: {
-        ...(input.metadata ?? {}),
+        ...callerMetadata,
         customData: {
           ...((input.metadata?.customData as Record<string, unknown>) ?? {}),
           sentByUserId: input.senderId,
         },
+        ...(cardGuardScan ? { cardGuardScan } : {}),
       } as Notification['metadata'],
       templateData: {},
       deliveryAttempts: [],

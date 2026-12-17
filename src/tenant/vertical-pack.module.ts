@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigPack } from './entities/config-pack.entity';
 import { TenantConfigPin } from '../iam/entities/tenant-config-pin.entity';
 import { VerticalPackService } from './services/vertical-pack.service';
+import { CardDataGuardService } from './services/card-data-guard.service';
 
 /**
  * Read-only access to Layer 4, for any module that needs it.
@@ -18,7 +19,7 @@ import { VerticalPackService } from './services/vertical-pack.service';
  */
 @Module({
   imports: [TypeOrmModule.forFeature([ConfigPack, TenantConfigPin])],
-  providers: [VerticalPackService],
-  exports: [VerticalPackService],
+  providers: [VerticalPackService, CardDataGuardService],
+  exports: [VerticalPackService, CardDataGuardService],
 })
 export class VerticalPackModule {}

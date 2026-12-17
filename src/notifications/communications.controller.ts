@@ -156,6 +156,7 @@ export class CommunicationsController {
       threadKey,
       metadata: dto.metadata,
       asCounterparty: this.clientScope(req),
+      vertical: req.tenantVertical ?? null,
     });
   }
 
@@ -179,6 +180,7 @@ export class CommunicationsController {
       content: dto.content,
       metadata: dto.metadata,
       asCounterparty: this.clientScope(req),
+      vertical: req.tenantVertical ?? null,
     });
   }
 

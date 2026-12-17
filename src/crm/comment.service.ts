@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -12,6 +13,9 @@ import {
 } from './entities/universal-entity.entity';
 import { CrmAccessService } from './crm-access.service';
 import { Actor } from '../common/access';
+import { MeruErrorCode } from '../common/types';
+import { scanForCardData } from '../common/card-data-detector';
+import { CardDataGuardService } from '../tenant/services/card-data-guard.service';
 
 export interface Comment {
   id: string;
@@ -51,7 +55,46 @@ export class CommentService {
     @InjectRepository(UniversalEntity)
     private readonly entities: Repository<UniversalEntity>,
     private readonly access: CrmAccessService,
+    private readonly cardDataGuard: CardDataGuardService,
   ) {}
+
+  /**
+   * ADR 0026 §4 attachment point 1 — the PAN guard. `mode: 'off'` (every GRC
+   * pack today; the immigration fallback when no pack has loaded resolves to
+   * `warn`, never `off` — see `CardDataGuardService`) returns `null` without
+   * even calling the scanner: a true no-op, so GRC comment behaviour is
+   * byte-identical and no CPU is spent on a tenant that has not opted in.
+   *
+   * Comment bodies are never redacted in storage under `warn` — only
+   * flagged (attachment point 1's contract is "save, flag", not "save
+   * redacted"; redaction is reserved for extraction output and, per the
+   * 2026-09-17 Anton/Owen pass, the three new client/staff-typed fields in
+   * `VacService` — see that file).
+   */
+  private async cardGuardScan(
+    tenantId: string,
+    vertical: string | null,
+    value: string,
+  ): Promise<{ version: string; ranAt: string; hit: boolean } | null> {
+    const { mode } = await this.cardDataGuard.resolve(tenantId, vertical);
+    if (mode === 'off') return null;
+
+    const scan = scanForCardData(value);
+    if (scan.hit && mode === 'block') {
+      throw new UnprocessableEntityException({
+        code: MeruErrorCode.VALIDATION_CONSTRAINT,
+        message:
+          'A card-number-like sequence was detected in this note and must be ' +
+          'removed before it can be saved.',
+      });
+    }
+
+    return {
+      version: scan.detectorVersion,
+      ranAt: new Date().toISOString(),
+      hit: scan.hit,
+    };
+  }
 
   /**
    * Add a comment to a record.
@@ -68,6 +111,11 @@ export class CommentService {
    * server-side: a client-supplied `internal: true`/`false` is not trusted,
    * the same way `includeInternal` on `list()` is not trusted from the query
    * string.
+   *
+   * `vertical` selects the pack `cardGuardScan` (ADR 0026 §4 attachment
+   * point 1) reads `compliance.cardDataGuard.mode` from. Optional, defaulting
+   * to `null` (mode `off`), so every existing internal call site keeps
+   * compiling and keeps its behaviour unchanged.
    */
   async add(
     tenantId: string,
@@ -75,6 +123,7 @@ export class CommentService {
     parentId: string,
     input: { body: string; authorId: string; internal?: boolean },
     actor: Actor,
+    vertical: string | null = null,
   ): Promise<Comment> {
     const body = input.body?.trim();
     if (!body) {
@@ -99,6 +148,12 @@ export class CommentService {
     const internal =
       this.access.hasTenantWideReach(actor) ? (input.internal ?? false) : false;
 
+    // ADR 0026 §4 — scan BEFORE save, BEFORE any audit call downstream of it
+    // (this service writes none today, but the ordering rule is unconditional:
+    // a rejected write must never reach one). `mode: 'block'` throws 422 here,
+    // before `this.entities.save` is ever called.
+    const cardGuardScan = await this.cardGuardScan(tenantId, vertical, body);
+
     const saved = await this.entities.save(
       this.entities.create({
         tenantId,
@@ -110,6 +165,7 @@ export class CommentService {
           parentEntityType: parent.type,
           parentEntityId: parentId,
           internal,
+          ...(cardGuardScan ? { cardGuardScan } : {}),
         },
       }),
     );

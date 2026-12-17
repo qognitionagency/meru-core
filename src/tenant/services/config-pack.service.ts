@@ -1,3 +1,4 @@
+import { isUUID } from 'class-validator';
 import {
   Injectable,
   Logger,
@@ -75,6 +76,12 @@ export class ConfigPackService {
   }
 
   async findById(id: string): Promise<ConfigPack> {
+    // `id` is a uuid column. A non-uuid (`GET /config-packs/me`, `/pins`:
+    // routes that do not exist and fall into `@Get(':id')`) reached Postgres
+    // as 22P02 and answered 500. No pack has such an id, so it is a 404.
+    if (!isUUID(id)) {
+      throw new NotFoundException(`Config pack '${id}' not found`);
+    }
     const pack = await this.configPackRepo.findOne({ where: { id } });
     if (!pack) {
       throw new NotFoundException(`Config pack '${id}' not found`);

@@ -4,6 +4,19 @@ import { Repository } from 'typeorm';
 import { ConfigPack } from '../entities/config-pack.entity';
 import { TenantConfigPin } from '../../iam/entities/tenant-config-pin.entity';
 import { TenantContext } from '../../core/tenancy/tenant-context';
+import { stageBindingOf } from './pack-stage-binding';
+
+/** How a caller wants a pack read to behave when the pin cannot be read. */
+export interface PackReadOptions {
+  /**
+   * true: a pin lookup that throws is rethrown, never answered with the base
+   * pack. For a reader that ENFORCES something the pinned pack declares (the
+   * payment gate, ADR 0030): the base pack may declare nothing, so serving
+   * it would silently disarm the rule. Default false keeps the degrade-to-
+   * base behaviour every display reader relies on.
+   */
+  failClosed?: boolean;
+}
 
 /**
  * The one place that answers "give me section X of the config pack serving
@@ -58,6 +71,7 @@ export class VerticalPackService {
   private async pinnedFor(
     tenantId: string,
     vertical: string,
+    failClosed = false,
   ): Promise<ConfigPack | null> {
     try {
       const pins = await this.pinRepo.find({
@@ -73,6 +87,13 @@ export class VerticalPackService {
       }
       return null;
     } catch (err) {
+      if (failClosed) {
+        this.logger.error(
+          `Pin lookup failed for tenant ${tenantId}; refusing rather than ` +
+            `serving the base pack: ${(err as Error).message}`,
+        );
+        throw err;
+      }
       this.logger.warn(
         `Pin lookup failed for tenant ${tenantId}; falling back to the base pack: ${
           (err as Error).message
@@ -91,14 +112,17 @@ export class VerticalPackService {
    * Ordered in SQL. `findOne` without an explicit order returns an arbitrary
    * row, and the arbitrary row is wrong roughly as often as it is right.
    */
-  async forVertical(vertical: string | null): Promise<ConfigPack | null> {
+  async forVertical(
+    vertical: string | null,
+    opts: PackReadOptions = {},
+  ): Promise<ConfigPack | null> {
     if (!vertical) return null;
 
     // A pinned tenant gets its pinned pack — usually a country overlay — on
     // every read path, which is what pinning is for.
     const tenantId = TenantContext.getTenantId();
     if (tenantId) {
-      const pinned = await this.pinnedFor(tenantId, vertical);
+      const pinned = await this.pinnedFor(tenantId, vertical, opts.failClosed === true);
       if (pinned) return pinned;
     }
 
@@ -118,6 +142,29 @@ export class VerticalPackService {
       .addOrderBy('p.version', 'DESC')
       .addOrderBy('p.code', 'ASC')
       .getOne();
+  }
+
+  /**
+   * Codes of the active packs for `vertical` whose workflows bind the stage
+   * of `entityType` (declare `stageAttribute`). For saying, when a tenant's
+   * own pack binds nothing, which pack WOULD — today the AU overlay binds
+   * `case` and the base `immigration` pack does not, so an unpinned firm is
+   * not gated. Empty for every GRC pack. Pack rows are not tenant data.
+   */
+  async bindingPacksFor(vertical: string, entityType: string): Promise<string[]> {
+    const packs = await this.configPackRepo.find({
+      where: { vertical, isActive: true },
+    });
+    const out: string[] = [];
+    for (const p of packs) {
+      try {
+        if (stageBindingOf((p.schema as any)?.workflows, entityType)) out.push(p.code);
+      } catch {
+        // Workflows that disagree on where the stage is still declare one.
+        out.push(p.code);
+      }
+    }
+    return out.sort();
   }
 
   /**

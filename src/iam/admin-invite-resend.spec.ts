@@ -274,6 +274,9 @@ describe('POST /tenants/:tenantId/admin-invite/resend', () => {
           // never client input.
           auditEmail: 'op@meru.internal',
         }),
+        // Operator route: a missing link comes back with the configuration
+        // detail (APP_URL), which tenant routes do not get (Owen, 2026-12-17).
+        { operatorDetail: true },
       );
 
       // `IamService.resendInvite` writes its own `INVITE_RESENT` audit row
@@ -399,10 +402,10 @@ describe('POST /tenants/:tenantId/admin-invite/resend', () => {
       expect(paramList).toContain("@Param('tenantId', ParseUUIDPipe)");
     });
 
-    it('does NOT require this on the older, untouched routes on this controller (out of scope for this change)', () => {
-      // Pinned so a future edit does not silently widen this beyond what was
-      // asked — those routes take a plain string today.
-      expect(source).toContain("@Param('id') id: string");
+    it('every tenant id param on this controller now carries it (tenant-id-param.spec.ts proves the 400 over HTTP)', () => {
+      // Widened 2026-12-17: `/tenants/undefined/...` answered 500 on dev
+      // (partner-journey simulation). No tenant id reaches Postgres unparsed.
+      expect(source).not.toContain("@Param('id') id: string");
     });
 
     it("ParseUUIDPipe itself refuses a non-uuid tenantId with a 400, before any query runs", async () => {

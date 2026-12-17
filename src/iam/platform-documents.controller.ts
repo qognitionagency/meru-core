@@ -1,4 +1,11 @@
-import { Controller, Get, Param, Request, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Request,
+  UseGuards,
+} from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import {
   ApiBearerAuth,
@@ -75,7 +82,10 @@ export class PlatformDocumentsController {
   @ApiResponse({ status: 200, description: 'Document metadata retrieved' })
   @ApiResponse({ status: 403, description: 'Requires platform_admin' })
   @ApiResponse({ status: 404, description: 'Tenant not found' })
-  documents(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+  documents(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.tenancyService.runAsGod(
       req.user.id,
       id,

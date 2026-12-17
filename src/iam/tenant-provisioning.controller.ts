@@ -28,6 +28,7 @@ import {
   ApiQuery,
 } from '@nestjs/swagger';
 import { PolicyGuard } from './guards/policy.guard';
+import { NoImpersonationGuard } from './guards/no-impersonation.guard';
 import { TenantProvisioningService } from './tenant-provisioning.service';
 // Value import, deliberately not `import type`. `emitDecoratorMetadata` records
 // the parameter's runtime constructor for ValidationPipe to reflect on; a type-only
@@ -251,17 +252,24 @@ export class TenantProvisioningController {
           tenantId,
           dto?.userId,
         );
-        const result = await this.iamService.resendInvite(tenantId, target.id, {
-          id: req.user.id,
-          // Matches `provisionTenant`'s own invite call: the recipient has
-          // never heard of the individual operator, only of Meru.
-          name: 'Meru Platform',
-          // But the audit trail must still name the real operator, not the
-          // mail's display name — see `IamService.resendInvite`'s doc
-          // comment. `req.user.email` is server-derived from the JWT, never
-          // client input.
-          auditEmail: req.user.email,
-        });
+        const result = await this.iamService.resendInvite(
+          tenantId,
+          target.id,
+          {
+            id: req.user.id,
+            // Matches `provisionTenant`'s own invite call: the recipient has
+            // never heard of the individual operator, only of Meru.
+            name: 'Meru Platform',
+            // But the audit trail must still name the real operator, not the
+            // mail's display name — see `IamService.resendInvite`'s doc
+            // comment. `req.user.email` is server-derived from the JWT, never
+            // client input.
+            auditEmail: req.user.email,
+          },
+          // platform_admin-only route: a missing link carries the
+          // configuration detail (APP_URL) that tenant routes do not get.
+          { operatorDetail: true },
+        );
         return { tenantId, userId: target.id, ...result };
       },
     );
@@ -275,7 +283,7 @@ export class TenantProvisioningController {
   @ApiParam({ name: 'id', description: 'Tenant id' })
   async suspend(
     @Request() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     // Audited under `id` (the tenant being suspended), not the operator's
     // own tenant — the correct target was right there in the parameter list.
@@ -299,7 +307,7 @@ export class TenantProvisioningController {
   @ApiParam({ name: 'id', description: 'Tenant id' })
   async resume(
     @Request() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
   ) {
     // Audited under `id` (the tenant being resumed), not the operator's own
     // tenant — the correct target was right there in the parameter list.
@@ -340,7 +348,7 @@ export class TenantProvisioningController {
   @ApiResponse({ status: 409, description: 'Tenant is already deleted' })
   async remove(
     @Request() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DeleteTenantDto,
   ) {
     // Audited under `id` (the tenant being deleted), not the operator's own
@@ -452,22 +460,31 @@ export class TenantProvisioningController {
     return result;
   }
 
-  // Guarded explicitly, for `PolicyGuard`/`@Roles` — this endpoint had opted
-  // out entirely, leaving a billing-mutating route reachable by anyone who
-  // could guess or observe a tenant id. `signup` and `check-slug` above stay
-  // public by design; everything that touches an existing tenant does not.
-  //
-  // *(Corrected 2026-09-10. This comment used to claim "there is no global
-  // APP_GUARD in this app — every controller opts in". `src/app.module.ts:153`
-  // registers `GlobalAuthGuard` as `APP_GUARD`: authentication IS default-deny
-  // and the public routes above are public because they carry `@Public()`, not
-  // because nothing guards them.)*
+  // A God-View write, platform_admin only (operator ruling 2026-12-17: the
+  // partner bills the firm, Meru bills the partner, and a firm does not set
+  // its own plan). Before this it carried no `@Roles` — `PolicyGuard` admits
+  // any signed-in role when none is declared — and no `runAsGod`, so any
+  // member of a firm could change their own firm's plan, unaudited, while an
+  // operator could reach no other firm (RLS on `tenants` hid the row).
+  // `NoImpersonationGuard`, as on the other God-View writes: the CRITICAL
+  // row names `req.user.id`, which under impersonation is not the operator.
   @Patch(':id/upgrade')
-  @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  @UseGuards(AuthGuard('jwt'), PolicyGuard, NoImpersonationGuard)
+  @Roles(PlatformRole.PLATFORM_ADMIN)
   @ApiBearerAuth('JWT-auth')
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiOperation({ summary: 'Upgrade tenant plan' })
-  @ApiResponse({ status: 200, description: 'Plan upgraded successfully' })
+  @ApiOperation({
+    summary: "Change a tenant's plan (God View)",
+    description:
+      'platform_admin only, audited via runAsGod: a CRITICAL row under the ' +
+      'target tenant records the old plan, the new plan and the actor before ' +
+      'the change, and the change does not happen if it cannot be written. ' +
+      "Rewrites `settings.limits`/`settings.features`; never the frozen " +
+      '`settings.modules` grant — use PUT /tenants/:id/entitlements for that.',
+  })
+  @ApiResponse({ status: 200, description: 'Plan changed' })
+  @ApiResponse({ status: 400, description: 'Malformed id or unknown plan' })
+  @ApiResponse({ status: 403, description: 'Requires platform_admin' })
   @ApiResponse({ status: 404, description: 'Tenant not found' })
   @ApiParam({ name: 'id', description: 'Tenant ID' })
   @ApiBody({
@@ -479,23 +496,54 @@ export class TenantProvisioningController {
       required: ['plan'],
     },
   })
-  async upgradePlan(@Param('id') id: string, @Body('plan') plan: TenantPlan) {
-    const tenant = await this.tenantProvisioningService.upgradeTenantPlan(
+  async upgradePlan(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body('plan') plan: TenantPlan,
+  ) {
+    // Refused before any audit row: an unknown value would otherwise reach
+    // the Postgres enum and come back as a 500.
+    if (!Object.values(TenantPlan).includes(plan)) {
+      throw new BadRequestException(
+        `Unknown plan '${plan}'. Expected one of: ${Object.values(TenantPlan).join(', ')}`,
+      );
+    }
+
+    // Tenant scope: both the read and the write are `tenants` by `{ id }`
+    // under the God-View bypass `runAsGod` sets, each preceded by a CRITICAL
+    // row filed under the TARGET tenant (`id`), naming the operator. The old
+    // plan is read in its own audited step because the change row must state
+    // it, and `runAsGod` writes that row before its work runs — the same
+    // shape as `PUT /tenants/:id/entitlements`.
+    const from = await this.tenancyService.runAsGod(
+      req.user.id,
       id,
-      plan,
+      `Read current plan for tenant ${id} before a plan change (God View)`,
+      () => this.tenantProvisioningService.getTenantPlan(id),
     );
 
-    return tenant;
+    return this.tenancyService.runAsGod(
+      req.user.id,
+      id,
+      `Change plan for tenant ${id} (God View) — from=${from}, to=${plan}, ` +
+        `actor=${req.user.id}`,
+      () => this.tenantProvisioningService.upgradeTenantPlan(id, plan),
+    );
   }
 
   @Get(':id/stats')
   @UseGuards(AuthGuard('jwt'), PolicyGuard)
+  // Staff and above (Owen, 2026-12-17). With no `@Roles`, `PolicyGuard`
+  // admitted any signed-in role, so a `client` could read their own firm's
+  // staff, record and document counts. Another firm still needs
+  // platform_admin plus `runAsGod`, checked in the handler below.
+  @Roles(PlatformRole.PLATFORM_ADMIN, PlatformRole.FIRM_ADMIN, PlatformRole.STAFF)
   @ApiBearerAuth('JWT-auth')
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiOperation({
     summary: 'Get tenant statistics',
     description:
-      'Own tenant: any member. Another tenant: platform_admin only, and the ' +
+      'Own tenant: staff and above. Another tenant: platform_admin only, and the ' +
       'read runs through runAsGod so it is audited like every other ' +
       'cross-tenant access.',
   })
@@ -509,7 +557,10 @@ export class TenantProvisioningController {
   })
   @ApiResponse({ status: 404, description: 'Tenant not found' })
   @ApiParam({ name: 'id', description: 'Tenant ID' })
-  async getStats(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+  async getStats(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     // This route accepted any id and ran on the caller's RLS-bound
     // connection, so asking for someone else's tenant returned ZEROS rather
     // than an error — silently wrong counts in the God UI, which is worse

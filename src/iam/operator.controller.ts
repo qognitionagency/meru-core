@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   Put,
   Request,
@@ -121,7 +122,10 @@ export class OperatorController {
   @ApiResponse({ status: 200, description: 'Entitlements retrieved' })
   @ApiResponse({ status: 403, description: 'Requires platform_admin' })
   @ApiResponse({ status: 400, description: 'Tenant not found' })
-  entitlements(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+  entitlements(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.forTenant(req, id, 'entitlements', () =>
       this.tenantProvisioningService.getEntitlements(id),
     );
@@ -149,7 +153,7 @@ export class OperatorController {
   @ApiResponse({ status: 400, description: 'Tenant not found, or reason too short' })
   async updateEntitlements(
     @Request() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: OperatorUpdateEntitlementsDto,
   ) {
     // Not routed through `forTenant`: `forTenant` lets an operator act on
@@ -159,14 +163,30 @@ export class OperatorController {
     // above already uses to bypass `forTenant`. `@Roles` above is the only
     // gate, and it is unconditional regardless of whose tenant `id` names.
 
-    // Computed here, before runAsGod, deliberately: TenancyService.runAsGod
-    // writes its audit entry BEFORE the wrapped work runs (CLAUDE.md §6.4),
-    // so `overage` — part of that entry's required context per ADR 0009
-    // §2.2 — must be known ahead of the write, not read off the write's own
-    // result. `getPlanAllowance` and `updateEntitlementsAsOperator` diff
-    // against the identical `PLAN_MODULES` map, so this is one computation
-    // done twice, not a second, driftable list.
-    const allowance = await this.tenantProvisioningService.getPlanAllowance(id);
+    // `overage` is part of the override's audit context (ADR 0009 §2.2), and
+    // `runAsGod` writes that row BEFORE its work runs (CLAUDE.md §7.7), so
+    // the plan allowance has to be known first.
+    //
+    // It is read in its OWN `runAsGod`, not on the caller's binding. It used
+    // to be read here directly, under the operator's own tenant binding, and
+    // `tenants` is FORCE RLS on `id = app.current_tenant_id()`: the target's
+    // row was invisible, `findOne` answered null, and every real override
+    // failed 400 "Tenant not found" (partner-journey simulation on dev,
+    // 2026-12-17). A cross-tenant read is God View, so it is audited like
+    // one: a CRITICAL row filed under the target, written before the read,
+    // and no read at all if that row cannot be written.
+    //
+    // Tenant scope: `getPlanAllowance` reads `tenants` by `{ id }` under the
+    // God-View bypass `runAsGod` sets; `@Roles(PLATFORM_ADMIN)` and
+    // `NoImpersonationGuard` above are the gate, and `id` is only ever a
+    // target, never the caller's own binding.
+    const allowance = await this.tenancyService.runAsGod(
+      req.user.id,
+      id,
+      `Read plan allowance for tenant ${id} to compute an entitlement ` +
+        `override's overage (God View)`,
+      () => this.tenantProvisioningService.getPlanAllowance(id),
+    );
     const overage = dto.modules.filter(
       (m) => !m.startsWith('country:') && !allowance.includes(m),
     );
@@ -202,7 +222,10 @@ export class OperatorController {
   @ApiParam({ name: 'id', description: 'Tenant id' })
   @ApiResponse({ status: 200, description: 'Branding retrieved' })
   @ApiResponse({ status: 403, description: 'Requires platform_admin' })
-  branding(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+  branding(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.forTenant(req, id, 'branding', () =>
       this.brandingService.get(id),
     );
@@ -220,7 +243,10 @@ export class OperatorController {
   @ApiParam({ name: 'id', description: 'Tenant id' })
   @ApiResponse({ status: 200, description: 'Connector catalogue + state' })
   @ApiResponse({ status: 403, description: 'Requires platform_admin' })
-  connectors(@Request() req: AuthenticatedRequest, @Param('id') id: string) {
+  connectors(
+    @Request() req: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
     return this.forTenant(req, id, 'connectors', async () => {
       const { vertical } =
         await this.tenantProvisioningService.getEntitlements(id);
@@ -258,7 +284,7 @@ export class OperatorController {
   })
   async impersonate(
     @Request() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ImpersonateDto,
   ) {
     // Not routed through `forTenant`: impersonating your own tenant is not a

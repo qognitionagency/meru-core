@@ -179,6 +179,18 @@ describe('TenantProvisioningService — signup invite gate (DEF-1)', () => {
       expect(hash(mailed.token)).toBe(saved.tokenHash);
     });
 
+    it('APP_URL unset: inviteUrl is null and inviteUrlError names the variable', async () => {
+      const { service, mailService } = makeService({ invite: null });
+      mailService.signupInviteUrl.mockReturnValue(null as any);
+      (mailService as any).linkConfigError = () => 'APP_URL is not set on this API';
+      const result: any = await service.mintSignupInvite(
+        { email: 'owner@newfirm.example' } as never,
+        'platform-admin-1',
+      );
+      expect(result.inviteUrl).toBeNull();
+      expect(result.inviteUrlError).toMatch(/APP_URL/);
+    });
+
     it('returns the raw token and its link to the platform_admin caller', async () => {
       // The operator recovery path. Without this the token exists in exactly
       // one place — the body of an email nobody in this system can read back —

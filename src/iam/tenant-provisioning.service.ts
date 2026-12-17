@@ -25,7 +25,7 @@ import { CreateTenantDto } from './dto/create-tenant.dto';
 import { MintTenantSignupInviteDto } from './dto/mint-tenant-signup-invite.dto';
 import { ModuleCode } from './entitlements/module-code';
 import { PlatformRole } from './enums/platform-role.enum';
-import { MailService } from '../core/mail/mail.service';
+import { MailService, maskEmail } from '../core/mail/mail.service';
 import { resolveMailBrand } from '../core/mail/mail-brand';
 import { MeruErrorCode } from '../common/types';
 import { AuditService } from '../audit/audit.service';
@@ -177,7 +177,9 @@ export class TenantProvisioningService {
     email: string;
     expiresAt: Date;
     token: string;
-    inviteUrl: string;
+    /** Null when `APP_URL` is not configured; `inviteUrlError` says so. */
+    inviteUrl: string | null;
+    inviteUrlError?: string;
     delivered: boolean;
   }> {
     const token = randomBytes(32).toString('base64url');
@@ -202,12 +204,14 @@ export class TenantProvisioningService {
       expiresAt,
     });
     if (!delivered) {
-      this.logger.warn(`Signup invite for ${email} minted but not delivered`);
+      this.logger.warn(`Signup invite for ${maskEmail(email)} minted but not delivered`);
     }
 
     this.logger.log(
       `Signup invite minted for ${email} by ${issuedBy} (email delivered: ${delivered})`,
     );
+
+    const inviteUrl = this.mailService.signupInviteUrl(token);
 
     // Built from the same helper the email uses, so the operator's copied link
     // and the emailed one can never drift apart — two independently-assembled
@@ -216,7 +220,16 @@ export class TenantProvisioningService {
       email,
       expiresAt,
       token,
-      inviteUrl: this.mailService.signupInviteUrl(token),
+      // Null when `APP_URL` is not configured (MailService fails closed — no
+      // default host), with the reason beside it for the operator.
+      inviteUrl,
+      ...(inviteUrl
+        ? {}
+        : {
+            inviteUrlError:
+              this.mailService.linkConfigError?.() ??
+              'APP_URL is not configured on this API; no link can be built.',
+          }),
       delivered,
     };
   }
@@ -478,6 +491,17 @@ export class TenantProvisioningService {
     }
   }
 
+  /**
+   * A tenant's current plan, for the audit row of a plan change (the caller
+   * wraps this in `runAsGod`; under any other binding RLS hides another
+   * tenant's row and this is a 404).
+   */
+  async getTenantPlan(tenantId: string): Promise<TenantPlan> {
+    const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
+    if (!tenant) throw new NotFoundException('Tenant not found');
+    return tenant.plan;
+  }
+
   async upgradeTenantPlan(
     tenantId: string,
     newPlan: TenantPlan,
@@ -649,7 +673,11 @@ export class TenantProvisioningService {
     inviteUser: (
       tenantId: string,
       invite: { email: string; role: string; firstName?: string; lastName?: string },
-    ) => Promise<{ inviteSent: boolean; inviteUrl?: string }>,
+    ) => Promise<{
+      inviteSent: boolean;
+      inviteUrl?: string | null;
+      inviteUrlError?: string;
+    }>,
   ): Promise<{
     tenant: Pick<Tenant, 'id' | 'slug' | 'name' | 'vertical' | 'plan' | 'status'>;
     inviteSent: boolean;
@@ -661,7 +689,9 @@ export class TenantProvisioningService {
      * `req.user.tenantId`, so the operator — who is not a member of the tenant
      * they just created — cannot reach it. This is the only route back.
      */
-    inviteUrl?: string;
+    inviteUrl?: string | null;
+    /** Why `inviteUrl` is null: `APP_URL` is not configured on this API. */
+    inviteUrlError?: string;
     connectorsEnabled: string[];
   }> {
     const plan = dto.plan ?? TenantPlan.FREE;
@@ -734,6 +764,7 @@ export class TenantProvisioningService {
       },
       inviteSent: invite.inviteSent,
       inviteUrl: invite.inviteUrl,
+      ...(invite.inviteUrlError ? { inviteUrlError: invite.inviteUrlError } : {}),
       connectorsEnabled: dto.connectors ?? [],
     };
   }

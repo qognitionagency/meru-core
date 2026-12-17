@@ -66,6 +66,65 @@ not declared in `render.yaml`. **Reported 2026-12-17: `APP_URL` is unset on `mer
 `[UNVERIFIED: I did not read Render's environment values]`, so dev sends no invite or reset mail and returns
 `inviteUrl: null`. See `docs/runbooks/first-customer-readiness.md` row 41.
 
+### Firm setup wizard, backend slice 1 (ADR 0035), 2026-12-18 (uncommitted; Owen: SHIP to staging after the boot proof)
+
+**Not committed, not deployed.** Migration `1757800000000-AddFirmSetup` (M6) has run only on a throwaway local
+Postgres; neither dev nor production has it. It must run on a database before code that reads its tables is
+pushed there, and `staging` auto-deploys.
+
+**Added**
+- `GET /tenant/profile` (any member of the firm) and `PUT /tenant/profile` (`firm_admin`): the firm's legal
+  name, address, contact, website, timezone, GST answer (`gstRegistered`: `true`, `false` or `null` for "not
+  answered") and registrations. Optimistic concurrency: `version` in the body, 409 `MER-RES-0005` with
+  `details.currentVersion` on a stale write. Registration schemes come from the pack (`firmSetup.registrationSchemes`,
+  new pack key; AU 2.15.0 declares `AU-ABN`), and the number is checked by format and check digit
+  (`MER-VAL-0003`). Strict audit: the request row is written first, or the change is refused with a 503.
+- `GET /tenant/onboarding`, `POST /tenant/onboarding/steps/:key/skip` (with a reason), `.../unskip`,
+  `.../steps/modules/confirm`, `POST /tenant/onboarding/complete`: all `firm_admin`. Each step's state is read
+  from the data it describes (nine readers, one query each, scoped `"tenantId" = $1` from the token, plus RLS).
+  `complete` refuses with 409 `MER-TENANT-0014` and `details.steps` while a required step is not saved.
+- The response carries `completed` (boolean) as well as `completedAt`. **`completedAt` is null when a firm is
+  complete with no recorded date**: one completed by the old wizard. Before this, `GET /tenant/onboarding`
+  read `completedAt: null` for such a firm while `GET /tenant/branding` said `onboardingComplete: true`; both
+  now use one rule (`isOnboardingComplete`: a recorded completion, M6's marker, or the live legacy flag), and
+  `complete` on such a firm is a no-op.
+- M6 creates `tenant_profiles`, `tenant_onboarding`, `tenant_bank_accounts` (identity columns refuse UPDATE by
+  trigger) and `import_runs`, each ENABLE and FORCE RLS, `meru_app` granted SELECT, INSERT, UPDATE only (no
+  DELETE). Firms whose legacy `settings.branding.onboardingComplete` is true get a `tenant_onboarding` row with
+  `completedViaLegacyFlag = true` and **`completedAt` null**: the old wizard recorded no date, and the
+  migration time would be an invented one. `down()` drops the four tables, the trigger and its function;
+  nothing it drops existed before.
+- Document templates may declare `requiresTrue` (paths that must be exactly `true`). The AU `tax_invoice`
+  requires the ABN and `gstRegistered: true`.
+- Error codes: `MER-TENANT-0014` (setup incomplete), `MER-VAL-0007` (a template needs a fact about the firm
+  that the firm has not given; `details.facts[].reason` is `registration_not_saved`,
+  `gst_registration_not_answered`, `not_gst_registered`, `firm_detail_not_saved` or `firm_fact_not_confirmed`),
+  `MER-RES-0007` (a template requires a registration it does not print). For a firm that answered no to GST,
+  the message says the document cannot be issued by a firm that is not registered for GST and offers nothing
+  to change. Wording is to be reviewed (Ruth).
+
+**Fixed**
+- **A placeholder with a hyphen was never filled.** `{{tenant.profile.registration.AU-ABN}}` matched nothing in
+  the placeholder grammar and would have been printed as literal braces. `-` is now allowed in a path.
+
+**Known open**
+- **The AU tax invoice cannot be produced at all.** Its template requires the ABN but its blocks (inherited
+  from the base pack) never print it, so generation refuses it with `MER-RES-0007` for every AU firm until
+  Kyle rules how a registration is printed. Deliberate: the alternative was a document titled "Tax invoice"
+  with no ABN on it.
+- **The base, CA, UK and NZ immigration packs are unchanged and still produce a "Tax invoice"** with no
+  registration and no GST answer required (`verticals/immigration.json` `tax_invoice` requires only
+  `client.fullName` and `paymentsTotal`; the three overlays declare no `tax_invoice`). Reported, not changed.
+- Template `blocks` merge by `type`, so an overlay cannot add one block without collapsing the base's blocks of
+  the same type. For Kyle.
+- **Booted locally (2026-12-18), not on dev.** The built app was started with every connection variable set
+  explicitly against a throwaway Postgres 17 on `localhost` (not the `.env`), schema built by `MigrateService`'s
+  empty-database bootstrap, packs loaded, two firms seeded by SQL. Log: `Nest application successfully
+  started`. Status codes as a firm admin: GET onboarding 200, GET profile 200, PUT profile 200 (bad ABN 400,
+  stale version 409), complete before modules 409, skip 200, unskip 200, modules confirm 200, complete 200 (and
+  200 again, same `completedAt`). As staff: PUT profile, skip and GET onboarding 403. A firm with only the
+  legacy flag read `completed: true, completedAt: null`.
+
 ### Gate, pin and cancel round, 2026-12-17 (4 commits, `b7af28a`..`ba5225d`)
 
 **Root cause found on dev.** No firm was ever pinned to a country pack. Nothing in the code creates a pin
@@ -281,7 +340,9 @@ Run by the operator's team against dev (`meru-core-api-dev`). Fixed in this tree
 400, and the dev invite links pointing at production (both above). **Not fixed:**
 - **A provisioned firm cannot complete onboarding.** The firm setup wizard saves nothing for most steps and
   a provisioned admin lands on "already set up" (see `../meru-core-fe/CHANGELOG.md`). The wizard is to be
-  rebuilt against `docs/adr/0035-firm-setup-wizard-contract.md`.
+  rebuilt against `docs/adr/0035-firm-setup-wizard-contract.md`. **Backend slice 1 (profile, status, skip,
+  modules, complete) is in the working tree, 2026-12-18, uncommitted; see "Firm setup wizard, backend slice 1"
+  above. Banking, import and the screens are not built.**
 - **No logo upload exists.** `grep -rn -i logo src --include='*.controller.ts'` finds no upload route, only the public tenant-resolve text; branding takes a `logoUrl` string. `[UNVERIFIED: not exhaustive; I did not read every branding handler.]`
 - **No read-only view of a firm for a support session.** A support session needs a per-request support
   token; the backend guard exists for impersonation, the screens do not use it yet.

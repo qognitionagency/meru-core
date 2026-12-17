@@ -2061,3 +2061,34 @@ branch is not a change the portals can see (`/api-json` is the check).
       `src/billing/billing.controller.ts` and `src/queue/queue.controller.ts`
       read only the caller's own tenant (`req.user.tenantId` / `@TenantId()`);
       neither accepts a target tenant id.
+
+21. **2026-12-18 — firm setup wizard, backend slice 1 (ADR 0035).** *Uncommitted,
+    not deployed. Migration M6 (`1757800000000-AddFirmSetup`) has run only on a
+    throwaway local database: run it on a database before pushing code that
+    reads its tables there (`staging` auto-deploys).* Detail: `CHANGELOG.md`,
+    "Firm setup wizard, backend slice 1".
+    - Routes: `GET`/`PUT /tenant/profile` (GET any member, PUT `firm_admin`);
+      `GET /tenant/onboarding`, `POST .../steps/:key/skip`, `.../unskip`,
+      `.../steps/modules/confirm`, `.../complete` (all `firm_admin`).
+    - **Tenancy:** every new query binds the tenant from the JWT as `$1`
+      (`"tenantId" = $1`, or `t."id" = $1` on `tenants`), and the four new
+      tables carry ENABLE + FORCE RLS with `meru_app` limited to SELECT,
+      INSERT, UPDATE. No route takes a tenant id from the request.
+    - **One completion rule:** `isOnboardingComplete`
+      (`src/tenant/onboarding/onboarding-policy.ts`) is read by both
+      `GET /tenant/onboarding` and `BrandingService`. A firm completed by the
+      old wizard reads `completed: true, completedAt: null` (no date was ever
+      recorded; M6 stores `completedViaLegacyFlag` rather than inventing one).
+    - **The AU `tax_invoice` is refused for every firm** (`MER-RES-0007`): it
+      requires the ABN and prints it nowhere. Waits on Kyle's ruling on how a
+      registration is printed. Base, CA, UK and NZ still produce a "Tax
+      invoice" with no registration required; reported, not changed.
+    - Firm-fact refusals on generation are `MER-VAL-0007` with
+      `details.facts[].reason`; wording to Ruth.
+    - **Booted locally** against a throwaway Postgres on `localhost` with every
+      variable set explicitly and no `.env` in the working directory:
+      `Nest application successfully started`; route status codes in the
+      CHANGELOG entry. Not run on dev or production.
+    - Not built: banking and import routes (tables exist), hosting
+      acknowledgement (`HOSTING_ACKNOWLEDGEMENT_REQUIRED_FOR_COMPLETION = false`
+      until Kyle's hosting step lands), every screen.

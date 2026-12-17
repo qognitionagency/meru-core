@@ -5,6 +5,7 @@ import {
   ConfigPackSchema,
   safeValidateConfigPack,
 } from '../../../packages/config-packs/_schema/pack.schema';
+import { Logger } from '@nestjs/common';
 import { ConfigPackLoaderService } from './config-pack-loader.service';
 import { RuleEvaluatorService } from '../../rules/rule-evaluator.service';
 
@@ -940,5 +941,72 @@ describe('a pack with every section survives load → persisted row', () => {
     expect(saved?.schema?.alertRules?.[0].cooldownHours).toBe(24);
     expect(saved?.schema?.alertRules?.[0].severity).toBe('warning');
     expect(saved?.schema?.fees?.[0].basis).toBe('per_case');
+  });
+});
+
+/**
+ * Owen's gate, 2026-12-17: 20 conditions in the immigration packs read
+ * `matter.subclass`, which no entity type declares and nothing writes. The
+ * loader now names every condition variable that is not a declared field of
+ * the entity type it applies to, a promoted column, or the pack's own
+ * stage/client attribute. A WARNING, not a refusal: the GRC packs fail it
+ * (`screening.riskLevel` is read by two transitions and declared by no GRC
+ * entity type), and GRC packs are not to be changed in this round.
+ */
+describe('ConfigPackLoaderService.undeclaredConditionVariables', () => {
+  const base = {
+    code: 'demo', name: 'Demo', version: '1.0.0', vertical: 'immigration', locales: ['en'],
+    entityTypes: [{ type: 'case', label: 'Case', fields: [{ key: 'visaSubclass', label: 'Subclass', type: 'text' }, { key: 'lodgedAt', label: 'Lodged', type: 'date' }] }],
+  };
+
+  it('names the pack, the path and the variable', () => {
+    const out = ConfigPackLoaderService.undeclaredConditionVariables({
+      ...base,
+      documentTypes: [{ key: 'coe', label: 'CoE', appliesWhen: { in: [{ var: 'matter.subclass' }, ['500']] } }],
+      alertRules: [{ key: 'late', label: 'Late', entityType: 'case', when: { '>': [{ var: 'courseEnd_daysSince' }, 1] } }],
+      workflows: [{ id: 'wf', name: 'WF', entityType: 'case', steps: [{ id: 'a', name: 'A', type: 'x', transitions: [{ to: 'b', label: 'B', condition: "matter.subclass in ['500']" }] }] }],
+      rules: [{ key: 'r', label: 'R', when: { '==': [{ var: 'applicant.age' }, 1] } }],
+    } as any);
+    expect(out).toEqual([
+      "demo: documentTypes[coe].appliesWhen reads 'matter.subclass', not a declared field",
+      "demo: rules[r].when reads 'applicant.age', not a declared field",
+      "demo: alertRules[late].when reads 'courseEnd_daysSince', not a declared field of 'case'",
+      "demo: workflows[wf].steps[a].transitions[->b].condition reads 'matter.subclass', not a declared field of 'case'",
+    ]);
+  });
+
+  it('accepts declared fields, their date derivatives, promoted columns and the pack stage attribute', () => {
+    expect(
+      ConfigPackLoaderService.undeclaredConditionVariables({
+        ...base,
+        documentTypes: [{ key: 'x', label: 'X', appliesWhen: { and: [{ in: [{ var: 'visaSubclass' }, ['500']] }, { '!=': [{ var: 'status' }, 'closed'] }] } }],
+        alertRules: [{ key: 'a', label: 'A', entityType: 'case', when: { and: [{ '<': [{ var: 'lodgedAt_daysSince' }, 3] }, { '==': [{ var: 'matter.stage' }, 'x'] }, { '<': [{ var: 'dueDate_daysUntil' }, 1] }] } }],
+        workflows: [{ id: 'wf', name: 'WF', entityType: 'case', stageAttribute: 'matter.stage', steps: [] }],
+      } as any),
+    ).toEqual([]);
+  });
+
+  it('on the shipped packs: GRC is caught (hence a warning), and no immigration pack reads a subclass path it does not declare', async () => {
+    const rows = new Map<string, any>();
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    const report = await new ConfigPackLoaderService({
+      findOne: async ({ where }: any) => rows.get(where.code) ?? null,
+      create: (x: any) => x,
+      save: async (x: any) => (rows.set(x.code, x), x),
+    } as any).reload();
+    expect(report.errors).toEqual([]);
+    expect(rows.size).toBe(10);
+    const findings = [...rows.values()].flatMap((r) =>
+      ConfigPackLoaderService.undeclaredConditionVariables({ ...r.schema, code: r.code }),
+    );
+    expect(findings.filter((f) => f.startsWith('grc:'))).toEqual([
+      "grc: workflows[aml-customer-onboarding].steps[initial_screening].transitions[->document_collection].condition reads 'screening.riskLevel', not a declared field of 'case'",
+      "grc: workflows[aml-customer-onboarding].steps[initial_screening].transitions[->enhanced_due_diligence].condition reads 'screening.riskLevel', not a declared field of 'case'",
+    ]);
+    expect(findings.filter((f) => /subclass/i.test(f))).toEqual([]);
+    const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(logged).toMatch(/grc: .*'screening\.riskLevel'/);
+    expect(logged).toMatch(/au-immigration: .*'applicant\.age'/);
+    warn.mockRestore();
   });
 });

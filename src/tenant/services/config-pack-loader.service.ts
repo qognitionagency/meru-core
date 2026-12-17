@@ -9,6 +9,7 @@ import {
 } from '../../../packages/config-packs/_schema/pack.schema';
 import { ConfigPack } from '../entities/config-pack.entity';
 import { forgetVerticalPackSummaries } from './country-pack';
+import { compileCondition } from '../../workflow/services/pack-condition';
 import { TenantContext } from '../../core/tenancy/tenant-context';
 
 /** What one load pass did, per pack and in aggregate. */
@@ -248,6 +249,148 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
     }
     return out;
   }
+
+  /**
+   * Every condition variable that names nothing the entity type declares.
+   *
+   * Owen's gate, 2026-12-17: 20 conditions in the immigration packs read
+   * `matter.subclass`. No entity type declares it and nothing writes it, so
+   * 13 checklist requirements vanished from every case, a workflow routed
+   * every case down one branch and an alert could never fire, and nothing
+   * said so. A variable is accepted when, after a trailing `_daysUntil` /
+   * `_daysSince` is removed, its first segment is a field the entity type
+   * declares or a promoted column, or the whole path is a workflow's
+   * `stageAttribute` / `clientAttribute` for that type.
+   *
+   * Which entity type: `alertRules[].entityType` and `workflows[].entityType`
+   * name theirs. `documentTypes[].appliesWhen` and `rules[].when` are
+   * evaluated against whatever record they are asked about, so they are
+   * checked against the fields of every entity type in the pack.
+   *
+   * Reported, not refused (`reload` logs these): the GRC packs fail it
+   * (`screening.riskLevel` on two transitions; GRC packs are not changed in
+   * the round that added this) and so do several immigration alert dates the
+   * entity types never declared. Making it a refusal is a pack-authoring
+   * decision once those are declared.
+   */
+  static undeclaredConditionVariables(pack: ConfigPackDefinition): string[] {
+    const p = pack as unknown as {
+      code?: string;
+      entityTypes?: Array<{ type?: string; fields?: Array<{ key?: string }> }>;
+      documentTypes?: Array<{ key?: string; appliesWhen?: unknown }>;
+      rules?: Array<{ key?: string; when?: unknown }>;
+      alertRules?: Array<{ key?: string; entityType?: string; when?: unknown }>;
+      workflows?: Array<{
+        id?: string;
+        entityType?: string;
+        stageAttribute?: string;
+        clientAttribute?: string;
+        steps?: Array<{
+          id?: string;
+          transitions?: Array<{ to?: string; condition?: string }>;
+        }>;
+      }>;
+    };
+    const fieldsByType = new Map<string, Set<string>>();
+    for (const et of p.entityTypes ?? []) {
+      if (typeof et?.type !== 'string') continue;
+      const set = fieldsByType.get(et.type) ?? new Set<string>();
+      for (const f of et.fields ?? []) if (typeof f?.key === 'string') set.add(f.key);
+      fieldsByType.set(et.type, set);
+    }
+    const pathsByType = new Map<string, Set<string>>();
+    for (const w of p.workflows ?? []) {
+      const set = pathsByType.get(w?.entityType ?? '') ?? new Set<string>();
+      for (const a of [w?.stageAttribute, w?.clientAttribute]) {
+        if (typeof a === 'string') set.add(a);
+      }
+      pathsByType.set(w?.entityType ?? '', set);
+    }
+    const union = <T>(sets: Iterable<Set<T>>) => {
+      const out = new Set<T>();
+      for (const s of sets) for (const v of s) out.add(v);
+      return out;
+    };
+    const allFields = union(fieldsByType.values());
+    const allPaths = union(pathsByType.values());
+
+    const varsIn = (node: unknown): string[] => {
+      if (Array.isArray(node)) return node.flatMap(varsIn);
+      if (!node || typeof node !== 'object') return [];
+      const entries = Object.entries(node as Record<string, unknown>);
+      if (entries.length === 1 && entries[0][0] === 'var') {
+        const v = entries[0][1];
+        const name = Array.isArray(v) ? v[0] : v;
+        return typeof name === 'string' && name !== '' ? [name] : [];
+      }
+      return entries.flatMap(([, v]) => varsIn(v));
+    };
+    const declared = (name: string, fields: Set<string>, paths: Set<string>) => {
+      const bare = name.replace(/_(daysUntil|daysSince)$/, '');
+      if (paths.has(bare)) return true;
+      const head = bare.split('.')[0];
+      return fields.has(head) || ConfigPackLoaderService.PROMOTED_COLUMNS.has(head);
+    };
+
+    const code = p.code ?? '?';
+    const out: string[] = [];
+    const check = (where: string, rule: unknown, fields: Set<string>, paths: Set<string>, of: string) => {
+      for (const name of new Set(varsIn(rule))) {
+        if (!declared(name, fields, paths)) {
+          out.push(`${code}: ${where} reads '${name}', not a declared field${of}`);
+        }
+      }
+    };
+
+    for (const d of p.documentTypes ?? []) {
+      if (d?.appliesWhen != null) {
+        check(`documentTypes[${d.key}].appliesWhen`, d.appliesWhen, allFields, allPaths, '');
+      }
+    }
+    for (const r of p.rules ?? []) {
+      if (r?.when != null) check(`rules[${r.key}].when`, r.when, allFields, allPaths, '');
+    }
+    for (const r of p.alertRules ?? []) {
+      const t = r?.entityType ?? '';
+      check(
+        `alertRules[${r.key}].when`,
+        r?.when,
+        fieldsByType.get(t) ?? new Set(),
+        pathsByType.get(t) ?? new Set(),
+        ` of '${t}'`,
+      );
+    }
+    for (const w of p.workflows ?? []) {
+      const t = w?.entityType ?? '';
+      for (const st of w?.steps ?? []) {
+        for (const tr of st?.transitions ?? []) {
+          if (!tr?.condition) continue;
+          const compiled = compileCondition(tr.condition);
+          // An uncompilable condition is already reported at materialisation
+          // (`unevaluableConditions`) and never opens; nothing to name here.
+          if (!compiled.ok) continue;
+          check(
+            `workflows[${w.id}].steps[${st.id}].transitions[->${tr.to}].condition`,
+            compiled.compiled.jsonLogic,
+            fieldsByType.get(t) ?? new Set(),
+            pathsByType.get(t) ?? new Set(),
+            ` of '${t}'`,
+          );
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * `universal_entities` columns a condition can read directly (every
+   * evaluator puts them beside the vertical attributes), and `_now`.
+   */
+  private static readonly PROMOTED_COLUMNS = new Set([
+    'id', 'tenantId', 'type', 'firstName', 'lastName', 'email', 'phoneNumber',
+    'status', 'dueDate', 'assignedTo', 'subjectEmail', 'recordNumber',
+    'vertical', 'environment', 'createdAt', 'updatedAt', 'deletedAt', '_now',
+  ]);
 
   static stageBindingProblems(pack: ConfigPackDefinition): string[] {
     const workflows = ((pack as { workflows?: unknown[] }).workflows ??
@@ -561,6 +704,18 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         if (unnamed.length) {
           report.errors.push(`${file}: ${unnamed.join('; ')}`);
           continue;
+        }
+
+        // Reported, not refused: see `undeclaredConditionVariables`.
+        const undeclared = ConfigPackLoaderService.undeclaredConditionVariables(
+          result.data,
+        );
+        if (undeclared.length) {
+          this.logger.warn(
+            `${result.data.code}: ${undeclared.length} condition variable(s) name ` +
+              `no declared field, so each evaluates as absent on every record: ` +
+              undeclared.join('; '),
+          );
         }
 
         const outcome = await this.upsertPack(result.data);

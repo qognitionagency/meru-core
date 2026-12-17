@@ -306,10 +306,13 @@ export class PaymentsController {
     @Body() dto: CreatePaymentDto,
   ) {
     // Actor for the audit row (simulation finding 5), from the JWT.
-    return this.paymentsService.create(req.user.tenantId, dto, {
-      id: req.user.id,
-      roles: req.user.roles ?? [],
-    });
+    return this.paymentsService.create(
+      req.user.tenantId,
+      dto,
+      { id: req.user.id, roles: req.user.roles ?? [] },
+      // ADR 0036 D3.1 item 7: `atStep` is checked against this vertical's pack.
+      req.tenantVertical ?? null,
+    );
   }
 
   @Patch(':id/settle')
@@ -329,17 +332,40 @@ export class PaymentsController {
   })
   @ApiParam({ name: 'id', description: 'Payment id' })
   @ApiResponse({ status: 200, description: 'Payment updated' })
-  @ApiResponse({ status: 400, description: 'Illegal status transition' })
-  @ApiResponse({ status: 403, description: 'Requires a staff role' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Illegal status transition; or MER-VAL-0002, a cancellation without a ' +
+      '`reason` of 10 to 500 characters',
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      'Requires a staff role; cancelling requires firm_admin and is refused ' +
+      'from an impersonation session (MER-AUTH-0009)',
+  })
   @ApiResponse({ status: 404, description: 'Payment not found' })
+  @ApiResponse({
+    status: 503,
+    description: 'A cancellation could not be audited, so nothing changed',
+  })
   async settle(
     @Request() req: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SettlePaymentDto,
   ) {
-    return this.paymentsService.settle(req.user.tenantId, id, dto, {
-      id: req.user.id,
-      roles: req.user.roles ?? [],
-    });
+    // ADR 0036 D3a: cancelling is firm-admin only and never from an
+    // impersonation session, so the marker travels with the roles.
+    return this.paymentsService.settle(
+      req.user.tenantId,
+      id,
+      dto,
+      {
+        id: req.user.id,
+        roles: req.user.roles ?? [],
+        impersonatedBy: req.user.impersonatedBy,
+      },
+      req.tenantVertical ?? null,
+    );
   }
 }

@@ -141,8 +141,12 @@ describe('Charges are audited', () => {
       findOne: jest.fn(async ({ where }: any) =>
         row && where.id === row.id && where.tenantId === T ? { ...row } : null,
       ),
+      // settle writes conditionally on the status it read (Owen, D3a gate)
+      update: jest.fn(async (where: any) => ({
+        affected: row && where.id === row.id && where.status === row.status ? 1 : 0,
+      })),
     };
-    return { service: new PaymentsService(repo as any, {} as any, audit as any), audit };
+    return { service: new PaymentsService(repo as any, {} as any, audit as any, {} as any), audit };
   }
 
   it('raising a charge writes a CREATE row with actor, tenant and payment id', async () => {

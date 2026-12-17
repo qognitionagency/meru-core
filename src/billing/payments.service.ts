@@ -1,9 +1,13 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import {
@@ -25,6 +29,19 @@ import {
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditSeverity } from '../audit/entities/audit-log.entity';
 import type { Actor } from '../common/access';
+import { MeruErrorCode, type UserPayload } from '../common/types';
+import { VerticalPackService } from '../tenant/services/vertical-pack.service';
+import {
+  readAttributePath,
+  stageBindingOf,
+} from '../tenant/services/pack-stage-binding';
+
+/** The caller as the controller passes it: JWT roles, plus the impersonation marker. */
+type PaymentActor = Actor & { impersonatedBy?: UserPayload['impersonatedBy'] };
+
+/** ADR 0036 D3a: the cancel reason, trimmed, 10..500 characters. */
+const CANCEL_REASON_MIN = 10;
+const CANCEL_REASON_MAX = 500;
 
 /**
  * The firm's receivables ledger — what its clients owe it for services.
@@ -72,6 +89,11 @@ export class PaymentsService {
     private readonly dataSource: DataSource,
     // Simulation finding 5: raising and settling a charge wrote no audit row.
     private readonly audit: AuditService,
+    // ADR 0036: `atStep` on create is checked against the pack's stage
+    // binding, and a cancellation's audit severity reads whether the record
+    // sits at a gated step. Pack rows are not tenant data; the ambient
+    // tenant's pin is resolved by `VerticalPackService`.
+    private readonly packs: VerticalPackService,
   ) {}
 
   /**
@@ -452,7 +474,12 @@ export class PaymentsService {
    * registration fee has no client and must not be attributed to whichever
    * applicant was handy.
    */
-  async create(tenantId: string, dto: CreatePaymentDto, actor?: Actor | null) {
+  async create(
+    tenantId: string,
+    dto: CreatePaymentDto,
+    actor?: Actor | null,
+    vertical: string | null = null,
+  ) {
     const direction = dto.direction ?? PaymentDirection.INBOUND;
 
     if (direction === PaymentDirection.INBOUND && !dto.clientId) {
@@ -471,6 +498,12 @@ export class PaymentsService {
     // Resolved once, here, so every row this method ever writes stores a real
     // `users.id` or nothing; there is no path that stores an id that can
     // never match a real login.
+    // ADR 0036 D3.1 item 7: before anything is resolved or written.
+    const atStep =
+      dto.atStep === undefined || dto.atStep === null
+        ? null
+        : await this.assertStepDeclared(tenantId, vertical, dto.entityId ?? null, dto.atStep);
+
     const clientId = dto.clientId
       ? await this.resolveClientUserId(tenantId, dto.clientId)
       : null;
@@ -487,6 +520,7 @@ export class PaymentsService {
       reference: dto.reference ?? null,
       dueDate: dto.dueDate ? new Date(dto.dueDate) : null,
       feeKind: dto.feeKind ?? null,
+      atStep,
       status: PaymentStatus.PENDING,
     });
     const saved = await this.paymentRepo.save(payment);
@@ -505,6 +539,7 @@ export class PaymentsService {
         currency: saved.currency,
         entityId: saved.entityId ?? null,
         clientId: saved.clientId ?? null,
+        atStep: saved.atStep ?? null,
       },
       context: { event: 'payment.raised' },
     });
@@ -523,8 +558,15 @@ export class PaymentsService {
     tenantId: string,
     id: string,
     dto: SettlePaymentDto,
-    actor?: Actor | null,
+    actor?: PaymentActor | null,
+    vertical: string | null = null,
   ) {
+    // ADR 0036 D3a: who may cancel, and with what reason, is decided before
+    // the charge is read, so the answer never depends on its current status.
+    const cancelling = dto.status === PaymentStatus.CANCELLED;
+    const cancelReason = cancelling ? this.assertMayCancel(actor, dto.reason) : null;
+
+    // Tenant scope: `{ tenantId, id }` with tenantId from the JWT, plus RLS.
     const payment = await this.paymentRepo.findOne({ where: { tenantId, id } });
     if (!payment) throw new NotFoundException('Payment not found');
 
@@ -553,22 +595,43 @@ export class PaymentsService {
       );
     }
 
-    const statusBefore = payment.status;
-    payment.status = dto.status;
-    payment.paidAt =
-      dto.status === PaymentStatus.PAID
-        ? (payment.paidAt ?? new Date())
-        : payment.paidAt;
-    payment.metadata = {
-      ...(payment.metadata ?? {}),
-      // How the money actually arrived. Free text on purpose: the set of
-      // methods is a firm's business, not something core should enumerate.
-      ...(dto.method ? { method: dto.method } : {}),
-      ...(dto.note ? { note: dto.note } : {}),
-    };
-    if (dto.reference !== undefined) payment.reference = dto.reference;
+    if (cancelling) {
+      return this.cancel(tenantId, payment, dto, actor!, cancelReason!, vertical);
+    }
 
-    const saved = await this.paymentRepo.save(payment);
+    const statusBefore = payment.status;
+    const patch: Partial<Payment> = {
+      status: dto.status,
+      paidAt:
+        dto.status === PaymentStatus.PAID
+          ? (payment.paidAt ?? new Date())
+          : payment.paidAt,
+      metadata: {
+        ...(payment.metadata ?? {}),
+        // How the money actually arrived. Free text on purpose: the set of
+        // methods is a firm's business, not something core should enumerate.
+        ...(dto.method ? { method: dto.method } : {}),
+        ...(dto.note ? { note: dto.note } : {}),
+      },
+      ...(dto.reference !== undefined ? { reference: dto.reference } : {}),
+    };
+
+    // Conditional on the status read above, so a concurrent settle or cancel
+    // cannot both pass the transition check and both write (Owen, D3a gate).
+    if (!(await this.writeIfStatus(tenantId, id, statusBefore, patch))) {
+      await this.auditWrite({
+        tenantId,
+        userId: actor?.id ?? 'unknown',
+        action: AuditAction.UPDATE,
+        entityType: 'payment',
+        entityId: id,
+        severity: AuditSeverity.WARNING,
+        description: `Charge not moved from ${statusBefore} to ${dto.status}: it changed concurrently`,
+        context: { event: 'payment.settle_not_applied', expectedStatus: statusBefore, requested: dto.status },
+      });
+      throw this.changedConcurrently(id, statusBefore);
+    }
+    const saved = { ...payment, ...patch } as Payment;
     await this.auditWrite({
       tenantId,
       userId: actor?.id ?? 'unknown',
@@ -583,5 +646,284 @@ export class PaymentsService {
       context: { event: 'payment.settled', method: dto.method ?? null },
     });
     return this.present(saved);
+  }
+
+  /**
+   * `UPDATE payments SET … WHERE id AND "tenantId" AND status = :statusBefore`.
+   * true when the row matched. The read-then-check in `settle` is only a
+   * pre-check; this is what makes the transition atomic. Tenant scope:
+   * `tenantId` from the JWT in the WHERE, plus RLS.
+   */
+  private async writeIfStatus(
+    tenantId: string,
+    id: string,
+    statusBefore: PaymentStatus,
+    patch: Partial<Payment>,
+  ): Promise<boolean> {
+    const result = await this.paymentRepo.update(
+      { id, tenantId, status: statusBefore },
+      patch as never,
+    );
+    return (result.affected ?? 0) > 0;
+  }
+
+  private changedConcurrently(id: string, expectedStatus: PaymentStatus): ConflictException {
+    return new ConflictException({
+      code: MeruErrorCode.RESOURCE_VERSION_CONFLICT,
+      message:
+        `This charge changed while the request was in flight (it is no longer ` +
+        `${expectedStatus}). Reload it and try again.`,
+      details: { paymentId: id, expectedStatus },
+    });
+  }
+
+  // ── ADR 0036 D3a: cancelling a charge ─────────────────────────────────────
+
+  /**
+   * Firm admin only; never from an impersonation session; a bare
+   * `platform_admin` is refused too (an operator does not write off a firm's
+   * client debt). Then a reason of 10..500 characters. Returns the trimmed
+   * reason. The DTO only checks the type, so both refusals carry the code
+   * the ADR names rather than the generic pipe code.
+   */
+  private assertMayCancel(actor: PaymentActor | null | undefined, reason: unknown): string {
+    if (
+      !actor ||
+      actor.impersonatedBy ||
+      !(actor.roles ?? []).includes(PlatformRole.FIRM_ADMIN)
+    ) {
+      throw new ForbiddenException({
+        code: MeruErrorCode.AUTH_INSUFFICIENT_ROLE,
+        message: 'Only a firm admin may cancel a charge.',
+      });
+    }
+    const trimmed = typeof reason === 'string' ? reason.trim() : '';
+    if (trimmed.length < CANCEL_REASON_MIN || trimmed.length > CANCEL_REASON_MAX) {
+      throw new BadRequestException({
+        code: MeruErrorCode.VALIDATION_REQUIRED_FIELD,
+        message:
+          `A reason of ${CANCEL_REASON_MIN} to ${CANCEL_REASON_MAX} characters ` +
+          'is required to cancel a charge.',
+        details: { field: 'reason', min: CANCEL_REASON_MIN, max: CANCEL_REASON_MAX },
+      });
+    }
+    return trimmed;
+  }
+
+  /**
+   * Request row (strict, before the change) → save → cancelled row, or a
+   * not-applied row if the save fails; one `changeId`. The same shape as the
+   * payment-gate override (ADR 0030 D5): if the request cannot be recorded,
+   * nothing changes. No `payment.settled` row is written for a cancel.
+   */
+  private async cancel(
+    tenantId: string,
+    payment: Payment,
+    dto: SettlePaymentDto,
+    actor: PaymentActor,
+    reason: string,
+    vertical: string | null,
+  ) {
+    const changeId = crypto.randomUUID();
+    const statusBefore = payment.status;
+    const base = {
+      tenantId: payment.tenantId,
+      userId: actor.id,
+      action: AuditAction.UPDATE,
+      entityType: 'payment',
+      entityId: payment.id,
+    };
+    const facts = {
+      changeId,
+      recordId: payment.entityId ?? null,
+      clientId: payment.clientId ?? null,
+      amountMinor: Number(payment.amountMinor),
+      currency: payment.currency,
+      atStep: payment.atStep ?? null,
+      statusBefore,
+      reason,
+    };
+
+    try {
+      await this.audit.logEvent({
+        ...base,
+        severity: AuditSeverity.WARNING,
+        description: `Cancellation of a ${statusBefore} charge requested: ${reason}`,
+        context: { event: 'payment.cancel_requested', ...facts },
+      });
+    } catch (err) {
+      this.logger.error(
+        `Charge cancellation could not be audited (payment ${payment.id}); refused: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException('Audit log unavailable — change refused');
+    }
+
+    const patch: Partial<Payment> = {
+      status: PaymentStatus.CANCELLED,
+      metadata: {
+        ...(payment.metadata ?? {}),
+        ...(dto.note ? { note: dto.note } : {}),
+        cancelReason: reason,
+        cancelledBy: actor.id,
+        cancelledAt: new Date().toISOString(),
+      },
+      ...(dto.reference !== undefined ? { reference: dto.reference } : {}),
+    };
+
+    let matched: boolean;
+    try {
+      // Conditional on the status read, like settle: a cancel that lost a
+      // race with a settle (or another cancel) changes nothing.
+      matched = await this.writeIfStatus(tenantId, payment.id, statusBefore, patch);
+    } catch (err) {
+      await this.auditWrite({
+        ...base,
+        severity: AuditSeverity.WARNING,
+        description:
+          'Charge cancellation not applied: ' +
+          (err instanceof Error ? err.message : String(err)),
+        context: { event: 'payment.cancel_not_applied', ...facts },
+      });
+      throw err;
+    }
+    if (!matched) {
+      await this.auditWrite({
+        ...base,
+        severity: AuditSeverity.WARNING,
+        description: 'Charge cancellation not applied: the charge changed concurrently',
+        context: { event: 'payment.cancel_not_applied', ...facts, lostRace: true },
+      });
+      throw this.changedConcurrently(payment.id, statusBefore);
+    }
+    const saved = { ...payment, ...patch } as Payment;
+
+    const critical =
+      !!payment.atStep || (await this.recordAtGatedStep(tenantId, vertical, payment.entityId ?? null));
+    await this.auditWrite({
+      ...base,
+      severity: critical ? AuditSeverity.CRITICAL : AuditSeverity.WARNING,
+      description: `Charge cancelled (was ${statusBefore}): ${reason}`,
+      context: { event: 'payment.cancelled', ...facts },
+    });
+    return this.present(saved);
+  }
+
+  /**
+   * Whether the charge's record sits at a step the pack gates
+   * (`paymentGate: true`). Severity only, so it never refuses: a record or
+   * pack that cannot be read answers true, because unknown is not clear.
+   * Tenant scope: the record is read by `{ id, tenantId }` with tenantId
+   * from the JWT, plus RLS.
+   */
+  private async recordAtGatedStep(
+    tenantId: string,
+    vertical: string | null,
+    entityId: string | null,
+  ): Promise<boolean> {
+    if (!entityId) return false;
+    try {
+      const record = await this.dataSource
+        .getRepository(UniversalEntity)
+        .findOne({ where: { id: entityId, tenantId } });
+      if (!record) return true;
+      const workflows = await this.packs.section<unknown[]>(vertical, 'workflows');
+      const binding = stageBindingOf(workflows, record.type);
+      if (!binding) return false;
+      const stage = readAttributePath(record.verticalAttributes, binding.stageAttribute);
+      if (typeof stage !== 'string' || stage === '') return false;
+      return (Array.isArray(workflows) ? workflows : []).some(
+        (w: any) =>
+          w?.entityType === record.type &&
+          typeof w?.stageAttribute === 'string' &&
+          (w.steps ?? []).some((st: any) => st?.id === stage && st?.paymentGate === true),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `Could not tell whether record ${entityId} is at a gated step; cancellation logged CRITICAL: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      return true;
+    }
+  }
+
+  // ── ADR 0036 D3.1 item 7: atStep on a raised charge ──────────────────────
+
+  /**
+   * `atStep` must be a step the caller's pack declares for the stage
+   * binding the charge belongs to:
+   *   - with `entityId`: that record, loaded `{ id, tenantId }`, must be of
+   *     a type whose stage the pack binds, and the step one of its steps;
+   *   - without: an unattached client charge, which the gate counts only for
+   *     types that declare a `clientAttribute`; the step must be one of
+   *     theirs.
+   * Undeclared step: 400 MER-VAL-0006. No binding, or the record not found
+   * in this tenant: 400 MER-VAL-0005. A pack that cannot be read: 503.
+   */
+  private async assertStepDeclared(
+    tenantId: string,
+    vertical: string | null,
+    entityId: string | null,
+    atStep: string,
+  ): Promise<string> {
+    let workflows: unknown[] | null;
+    try {
+      workflows = await this.packs.section<unknown[]>(vertical, 'workflows');
+    } catch (err) {
+      this.logger.error(
+        'Pack could not be read to check atStep: ' +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException(
+        'The pack could not be read, so atStep could not be checked. Try again.',
+      );
+    }
+
+    let known: string[];
+    if (entityId) {
+      // Tenant scope: `{ id, tenantId }`, tenantId from the JWT, plus RLS.
+      const record = await this.dataSource
+        .getRepository(UniversalEntity)
+        .findOne({ where: { id: entityId, tenantId } });
+      const binding = record ? stageBindingOf(workflows, record.type) : null;
+      if (!binding) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_CONSTRAINT,
+          message: record
+            ? `atStep applies only to a record whose stage the pack tracks; '${record.type}' has none.`
+            : 'atStep needs a record in this workspace; entityId names none.',
+          details: { field: 'atStep' },
+        });
+      }
+      known = binding.knownSteps;
+    } else {
+      const types = new Set(
+        (Array.isArray(workflows) ? workflows : [])
+          .map((w: any) => w?.entityType)
+          .filter((t: unknown): t is string => typeof t === 'string'),
+      );
+      known = [];
+      for (const t of types) {
+        const b = stageBindingOf(workflows, t);
+        if (b?.clientAttribute) known.push(...b.knownSteps);
+      }
+      if (!known.length) {
+        throw new BadRequestException({
+          code: MeruErrorCode.VALIDATION_CONSTRAINT,
+          message:
+            'atStep applies only to a record, or to a client of a record type whose stage the pack tracks.',
+          details: { field: 'atStep' },
+        });
+      }
+    }
+
+    if (!known.includes(atStep)) {
+      throw new BadRequestException({
+        code: MeruErrorCode.VALIDATION_INVALID_ENUM_VALUE,
+        message: `Stage '${atStep}' is not declared by the pack.`,
+        details: { field: 'atStep', value: atStep, allowed: Array.from(new Set(known)) },
+      });
+    }
+    return atStep;
   }
 }

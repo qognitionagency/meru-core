@@ -207,7 +207,7 @@ describe('PaymentsService — resolving clientId to a real user', () => {
       },
     };
 
-    const service = new PaymentsService(paymentRepo as any, dataSource as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */);
+    const service = new PaymentsService(paymentRepo as any, dataSource as any, { logEvent: async () => ({}) } as any /* audit stub: these specs are not about audit */, {} as any /* packs: not read without atStep or a cancel */);
     return { service, rows };
   };
 

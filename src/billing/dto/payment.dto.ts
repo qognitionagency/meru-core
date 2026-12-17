@@ -79,6 +79,21 @@ export class CreatePaymentDto {
   @IsUUID()
   entityId?: string;
 
+  @ApiPropertyOptional({
+    description:
+      'The workflow step this charge is for (ADR 0036 D3.1). A gated step ' +
+      'cannot be left until a charge tagged to it is pending, failed or paid. ' +
+      'Must be a step the pack declares for the record named by `entityId`; ' +
+      'without `entityId`, a step of a record type whose client the pack ' +
+      'tracks. Undeclared: 400 MER-VAL-0006. No such record, or a type with ' +
+      'no tracked stage: 400 MER-VAL-0005.',
+    example: 'step_key',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  atStep?: string;
+
   @ApiProperty({
     description:
       'Amount in MINOR units (cents/fils/pence). Integer only — a decimal ' +
@@ -207,6 +222,18 @@ export class SettlePaymentDto {
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Required when `status` is `cancelled` (ADR 0036 D3a): why the charge is ' +
+      'cancelled, 10 to 500 characters after trimming. Cancelling is firm-admin ' +
+      'only (403 MER-AUTH-0009 otherwise); a missing or out-of-range reason is ' +
+      '400 MER-VAL-0002. Stored as `metadata.cancelReason` and in the audit log. ' +
+      'Ignored for any other status.',
+  })
+  @IsOptional()
+  @IsString()
+  reason?: string;
 }
 
 /**

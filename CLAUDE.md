@@ -4,7 +4,60 @@
 > **Read this before any file edit.** Current state, gaps and what to build next
 > live in [AGENTS.md](AGENTS.md) — the only other document in this project.
 >
-> *Last verified 2026-09-05.*
+> *Last verified 2026-09-05. Sections dated before 2026-11-17 are stale where they
+> conflict with the block below; individual stale passages are marked inline.*
+
+> ## Direction as of 2026-12-17 (read this before anything below)
+>
+> Full plan: `~/.claude/plans/reflective-sprouting-storm-of-22a83e6e-4b3b-44d3-abce-bf6173b99a2d.md`.
+> Cross-repo state: `../CLAUDE.md` top block (it outranks this file on direction).
+>
+> - **What is being built:** Meru as a platform sold to a white-label **partner**. Order: a stable
+>   Meru platform and operator dashboard first; then ImmiStack under the partner's brand for
+>   Australian immigration firms. **The partner tier is being built now**, not an interim.
+>   Verified: `src/iam/entities/tenant.entity.ts` has no `kind` and no `partnerId` today.
+> - **Firms are replacing HubSpot.** Day one: contacts and pipeline, forms and lead capture. One
+>   **firm setup wizard** (import data, brand and colours, banking details, firm profile).
+> - **Ship without AI first.** This overrides the older "all AI before the first partner sale".
+> - **GovX is paused. The marketing site is undecided.**
+> - **Hosting is Render, not Vercel-only.** Dev deploys from branch `staging` (automatic); production
+>   from `main` (by hand). Source: `docs/runbooks/environments.md`. **On 2026-12-17 the Vercel
+>   backend `meru-core.vercel.app` still answered 200 and `app.immistack.com` was still served by
+>   Vercel (plan, "Where things stand"). Both were answering; which one is production is being
+>   settled (plan task 0.2).** Do not write "Vercel is dead", and do not assume Vercel is production.
+>   §6 row "Host", §8.1 and §8.4 to §8.6 below describe Vercel and are marked historical.
+> - **Code state (corrected 2026-12-17, later the same day):** `main` = `staging` = `wave0/back-online` at
+>   `1630214`. Branch `phase2/hardening-1` carries **uncommitted** work, **126 changed paths**
+>   (`git status --short | wc -l`; it was 84 at the first count), which has passed the code gate (Owen)
+>   per the request that asked for this update. `[UNVERIFIED: verdict not read by me.]` Contents: VAC (card
+>   authority, self-report), the payment gate (ADR 0030) on both stage-write paths, card-data detector v2,
+>   read-only impersonation, document-intelligence duplicate check removed, mail links from `APP_URL` only,
+>   packs 2.11.0 / AU 2.9.0 / CA, NZ, UK 2.5.0. `npm test` there, run 2026-12-17: **200 suites / 2,223
+>   tests, all passing (re-run, do not quote).** It read 188 / 2,088 earlier that day, before 19 failing VAC
+>   tests were fixed. Both Render APIs serve **291 paths / 346 operations** (measured 2026-11-17 and
+>   2026-12-17; the working tree adds routes that are not in either count). **The app was not booted
+>   locally on this tree: the local `.env` points at the production database. Do not boot it there.**
+> - **Deploy prerequisite, new: `APP_URL`.** Every emailed link is built from `APP_URL` alone
+>   (`src/core/mail/mail.service.ts`). There is no fallback host any more. Unset, or not an absolute
+>   http(s) URL, means **no link and no mail** for invites, signup invites, welcome mail and password
+>   resets, and operator responses carry `inviteUrl: null` with `inviteUrlErrorCode`
+>   `INVITE_LINK_UNAVAILABLE`. **`render.yaml` does not declare `APP_URL`**, so a blueprint deploy leaves it
+>   unset. Set it per environment by hand (`docs/runbooks/environments.md`, `render-deploy.md`).
+> - **Pack contract additions (this tree).** Workflow keys `stageAttribute` and `clientAttribute`; step keys
+>   `paymentGate` (opt-in) and `atOrAfterSubmission` (ADR 0030 D1a, optional). Core reads them through
+>   `src/tenant/services/pack-stage-binding.ts`; it names no stage. Entity field key `lockedWhen: true`
+>   reserves a key for a dedicated route: generic PATCH, create and import refuse it. See §4.2 rules 6 and 7.
+> - **Known gaps in this tree, recorded not fixed:** import updates do not check conditional locks or the
+>   payment gate; keys a pack does not reserve are last-writer-wins on concurrent PATCH; `matter.lodgedAt`
+>   is named in core (`src/crm/vac.service.ts`); the card detector flags roughly one in ten bare BSB plus
+>   account number strings (measured, `CHANGELOG.md` Known open); no billing or queue route lets a platform
+>   admin read another firm. Detail and the partner-journey findings: `CHANGELOG.md` `[Unreleased]`.
+> - **Do not run `scripts/provision-rls-role.js`** against a database a deployed API uses: it runs
+>   `ALTER ROLE meru_app ... PASSWORD` and takes that API down. §8.3 below used to tell you to.
+> - **Still true in the working tree on 2026-12-17:** `POST /billing/usage` and `POST /billing/credits`
+>   are `@Roles(STAFF, FIRM_ADMIN)` (`src/billing/billing.controller.ts`); `dataResidency: "AU"` is in
+>   `packages/config-packs/verticals/immigration.json:763`; `helpUrl` still points at `docs.meru.dev`
+>   (`src/main.ts:119`, `src/core/filters/http-exception.filter.ts:194`). All three are plan tasks.
 
 ---
 
@@ -17,7 +70,7 @@ packs**.
 
 | Layer | What it is | Cost per new vertical |
 |---|---|---|
-| **Meru Core** (`api.meru.com`) | 14 horizontal modules + 4 specialist engines | one-time, built |
+| **Meru Core** (`meru-core-api.onrender.com`; `api.meru.com` does not exist) | 14 horizontal modules + 4 specialist engines | one-time, built |
 | **Config packs** | JSON: forms, workflows, regulators, nav, dashboards, rules | **weeks** |
 | **Vertical UIs** | ImmiStack, GovernanceX, Meru Dashboard | 2–6 weeks each |
 
@@ -29,7 +82,7 @@ regulator in once and every vertical inherits it.
 | Domain | Tier | Purpose |
 |---|---|---|
 | `app.meru.com` | God UI | vertical/country registration, tenant health, flags, pack publishing |
-| `api.meru.com` | Core API | this repo — the 14 modules and 4 engines |
+| `meru-core-api.onrender.com` (production), `meru-core-api-dev.onrender.com` (dev) | Core API | this repo — the 14 modules and 4 engines. *(`api.meru.com` was planned and does not exist; `../CLAUDE.md` §4. Re-check DNS before relying on that: `[UNVERIFIED: not re-resolved 2026-12-17]`.)* |
 | `app.immistack.com` | Vertical UI | immigration: firm admin, staff, client portals |
 | `app.govx.com` | Vertical UI | banking GRC: sanctions, trade finance, AML |
 
@@ -74,7 +127,7 @@ Cross-vertical AI capability, in `src/ai/engines/`, reachable at `/engines/*`.
 | Engine | What it does | Notes |
 |---|---|---|
 | **Screening** 🎯 | fuzzy sanctions/PEP matching | Jaro-Winkler + Levenshtein + Soundex + Double Metaphone; **phonetic agreement is corroboration only, gated behind a Levenshtein floor** |
-| **Document Intelligence** 📄 | OCR, extraction, fraud signals | EXIF, font consistency, cross-tenant duplicate hashing |
+| **Document Intelligence** 📄 | OCR, extraction, fraud signals | EXIF, font consistency. **No duplicate check:** the process-wide "seen this hash" set was a cross-tenant oracle and was removed (ADR 0028 C11, 2026-11-17); `contentHash` is still returned |
 | **Regulatory Radar** 🛰️ | crawls official sources, diffs rules | target: rule change → draft pack diff in ≤24h |
 | **Vessel Tracking** 🚢 | AIS decoding, geofencing, dark-period detection | real NMEA decoding; `riskScore: null` means unknown |
 
@@ -130,6 +183,10 @@ nobody** — `RuleEvaluatorService` is the JsonLogic engine that `alertRules[]`
 and `scoringModels[]` call; it does not walk `pack.rules`. Do not author into
 `rules[]` expecting an effect.
 
+> **STALE (marked 2026-12-17).** `rules[]` has been read since 2026-08-22: `src/rules/pack-rule.service.ts`
+> (`PackRuleService`) evaluates it, read-only, via `GET /crm/entities/:id/rules`. `../CLAUDE.md` §16
+> records the fix. The paragraph above predates it.
+
 | Pack array | Evaluator | Lives in |
 |---|---|---|
 | `prompts[]` | prompt resolver (pack before DB) | AI |
@@ -170,6 +227,19 @@ Learned the hard way, twice:
    the platform *collects*, the second what it *produces*. A generated document
    that also satisfies a checklist requirement names it with `documentTypeKey`,
    or the checklist keeps asking for the document the firm just produced.
+6. **Core reads stage and payment facts from the pack, never by name (2026-12-17).** The payment gate
+   (ADR 0030) and the VAC routes (ADR 0026) ask the pack where a record keeps its stage
+   (`workflows[].stageAttribute`), which attribute holds its client (`clientAttribute`), which steps arm a gate
+   (`steps[].paymentGate: true`) and which steps come at or after submission
+   (`steps[].atOrAfterSubmission: true`). `paymentGate` and `atOrAfterSubmission` are allowed only in a workflow
+   whose entity type declares a `stageAttribute`, and the loader refuses a pack that breaks that or whose
+   workflows for one type disagree (`stageBindingProblems`). A gate is **armed only for a tenant that resolves a
+   pack carrying the keys** (the AU overlay, so a firm pinned to `au-immigration`) after a pack reload.
+   Known exception: `matter.lodgedAt` is still named in core (`VacService.cardAuthorityExpiry`) and has no pack key.
+7. **`lockedWhen: true` means route-owned.** The field is written only by its dedicated route. Generic
+   `PATCH` refuses it, `POST /crm/entities` and import accept it only at the pack's declared `default`, and
+   `updateEntity` keeps it from the locked row at save time. A conditional `lockedWhen` (an object) is checked
+   on PATCH only: **import updates do not evaluate it.**
 
 ---
 
@@ -224,7 +294,7 @@ without an explicit god-mode audit entry.
 "this applicant may see only their own rows", and every resource a client-role
 token can reach needs its own check. That has now been missed three times —
 `/crm/entities`, `/payments`, and `/communications/threads`, where a client read
-other clients' message bodies in production. When adding a resource the client
+other clients' message bodies in production. *(Marked 2026-12-17: `../CLAUDE.md` §8 counts five misses; the fourth and fifth were `/documents` and `POST /documents/generate/:templateKey`.)* When adding a resource the client
 portal touches, the question is not "is RLS on" but "what confines this to one
 user, and is it in the service rather than the controller".
 
@@ -316,6 +386,13 @@ Every state-changing action writes to AUD with hash-chained entries.
 owner would evade). Only `archived` may change; DELETE and TRUNCATE are refused.
 Not yet full WORM — a superuser can drop the trigger; real immutability needs S3
 Object Lock export.
+
+> **Check before relying on this (marked 2026-12-17).** `docs/runbooks/environments.md` §5 records that
+> neither dev nor production has the append-only trigger, because the empty-database bootstrap
+> marked every non-RLS migration applied without running it (source: that runbook citing
+> `~/qognition-ops/clients/meru/deliverables/adr-0028-dev-checks.md` F1). `[UNVERIFIED: I did not query
+> either database; confirm with a read-only SELECT on pg_trigger before quoting.]` Until then "append-only
+> via triggers" is an intention, not a measured property.
 
 ### 5.4b The ledger has two directions
 
@@ -409,14 +486,14 @@ with a natural-language command bar. Navigation renders from
 | Layer | Choice | Note |
 |---|---|---|
 | API | **NestJS 11**, REST + OpenAPI | Swagger `/api` |
-| ORM | **TypeORM 0.3**, 41 migrations | staying — a Drizzle port buys nothing here |
+| ORM | **TypeORM 0.3**, 52 migrations (counted 2026-12-17 from the files in `src/migrations/`, specs excluded) | staying — a Drizzle port buys nothing here |
 | DB | **Neon Postgres**, 3 databases | `meru` (control plane), `govx`, `immistack` |
 | Search | Postgres facade; Elasticsearch + pgvector available | ES optional, unwired |
 | Queue | **Postgres-backed** (`queue_jobs`) | Redis is *not* required |
 | Storage | **Supabase Storage** or S3, per-tenant prefix (§5.1b) | `STORAGE_PROVIDER=supabase\|s3`; GCS / Azure not built |
 | AI | `openai` SDK directly against any OpenAI-compatible endpoint — `langchain` is **not** a dependency | golden-rule default is **DeepSeek** (ADR 0003, still Proposed); **correction, 2026-09-08: the platform fallback reads only `OPENAI_API_KEY`** (`ai.service.ts:131`) — `AI_BASE_URL`/`AI_API_KEY`/`AI_DEFAULT_MODEL` and `DEEPSEEK_API_KEY` are read by no code path at all, individually re-grepped this session with zero hits each. This row previously said the fallback reads `AI_BASE_URL`/`AI_API_KEY`/`AI_DEFAULT_MODEL`, which contradicted §8.7 below and was wrong; §8.7 was the accurate one |
 | Auth | JWT + Passport, TOTP MFA, SAML | sessions revocable within 60s |
-| Host | Vercel `sin1`, CLI-deployed | `vercel --prod`; no git integration |
+| Host | **Render, Ohio, free plan** (dev from `staging`, production from `main`) since 2026-11-17; see `docs/runbooks/environments.md`. **Vercel `sin1` (historical, below) still answered 200 on 2026-12-17; which is production is being settled** | the older Vercel row read "CLI-deployed; no git integration", which §8.1 itself contradicts for `meru-core` |
 
 ---
 
@@ -430,7 +507,7 @@ meru-core/
 │   ├── audit/ integrations/ rules/ queue/ jobs/ orchestration/
 │   ├── core/          # tenancy, filters, interceptors, policies
 │   ├── common/        # shared types, Actor/scopeOf (access.ts)
-│   ├── migrations/    # 41 TypeORM migrations (re-counted 2026-09-08: `ls src/migrations/*.ts | grep -v spec | wc -l` = `ALL_MIGRATIONS` array length)
+│   ├── migrations/    # 52 TypeORM migrations (re-counted 2026-09-08: `ls src/migrations/*.ts | grep -v spec | wc -l` = `ALL_MIGRATIONS` array length)
 │   └── main.ts, app.module.ts, swagger.ts
 ├── packages/config-packs/
 │   ├── _schema/       # pack.schema.ts (Zod) + config-pack.schema.json
@@ -447,6 +524,11 @@ meru-core/
 ## 8. Operations
 
 ### 8.1 Deployed
+
+> **STALE as of 2026-11-17 for hosting (marked 2026-12-17).** This section describes the Vercel
+> deployment. Production and dev now run on Render (`docs/runbooks/environments.md`, `render.yaml`).
+> The Vercel backend still answered 200 on 2026-12-17, so treat both as possibly live until the
+> operator settles which is production. The migrations-before-code ordering below still holds.
 
 **https://meru-core.vercel.app** — Vercel `sin1`, project `meru-core`.
 API `/api/v1` · Swagger `/api` · spec `/api-json` · health `/api/v1/health`.
@@ -545,10 +627,17 @@ local Node, so nothing else catches it. It has bitten twice: `uuid`, then
 
 ### 8.3 Database
 
+> **Corrected 2026-12-17.** This block used to start with
+> `node scripts/provision-rls-role.js --write-env`. That script runs
+> `ALTER ROLE meru_app LOGIN PASSWORD ...` (`scripts/provision-rls-role.js:84`); against a database
+> a deployed API already uses, that API loses its login until its `DATABASE_APP_URL` is changed to
+> match. It is for standing up a new database only, per `docs/runbooks/provision-a-database.md`.
+> The default `.env` here is the production owner URL (`docs/runbooks/environments.md` §1), so print
+> the target host before every command that writes.
+
 ```bash
-node scripts/provision-rls-role.js --write-env   # create meru_app, write DATABASE_APP_URL
-npm run migration:run                            # apply migrations (idempotent)
-npm run rls:verify                               # prove isolation
+npm run migration:run                            # builds, then applies pending migrations to DATABASE_URL
+npm run rls:verify                               # prove isolation (needs DATABASE_APP_URL)
 ```
 
 **Full procedure: [`docs/runbooks/provision-a-database.md`](runbooks/provision-a-database.md).**
@@ -624,6 +713,11 @@ exception (no `tenantId`), and **47** rows in `migrations` matching 47 files and
 
 ### 8.4 Scheduled jobs on serverless
 
+> **Historical for Vercel (marked 2026-12-17).** On Render's free plan there are no cron services, so
+> `/jobs/tick` is called by nothing (workspace `CLAUDE.md` top block; `render.yaml` defines two cron
+> services that do not exist, `docs/runbooks/environments.md` §1). `.github/workflows/cron.yml` still
+> targets the Vercel host. Plan tasks 0.4. The job table below is still the catalogue.
+
 `@Cron` never fires on Vercel and the queue's polling loop is disabled under
 `VERCEL`. Every scheduled job is therefore also an HTTP route under `/jobs`,
 behind `CronSecretGuard`, which fails closed when `CRON_SECRET` is unset. They
@@ -656,6 +750,9 @@ separate question — check `GET /jobs/status` and, for screening specifically,
 
 ### 8.5 Serverless constraints
 
+> **Historical (marked 2026-12-17):** these hold only while the backend runs as a Vercel function. On
+> Render it is a long-running Node process (`node dist/src/main`).
+
 - Filesystem is read-only outside `/tmp`; anything writing at module init kills
   bootstrap before a route registers (hence `memoryStorage()` for uploads).
 - Static assets are not traced into the bundle. Files read by path must be in
@@ -667,6 +764,8 @@ separate question — check `GET /jobs/status` and, for screening specifically,
   a separate always-on service or a hosted realtime provider.
 
 ### 8.6 `api/index.js` is a second bootstrap, and it can drift from `src/main.ts`
+
+> **Applies only to the Vercel deployment (marked 2026-12-17).** Render runs `src/main.ts` directly.
 
 Vercel serves every route through `api/index.js`, which loads the compiled `dist/`
 output and hand-mirrors `main.ts`'s middleware stack (§10). Two things live only
@@ -741,6 +840,11 @@ platform credential set, and packs still pin `gpt-4o-mini` as the default model.
 ---
 
 ## 11. TODO — open work
+
+> **STALE (marked 2026-12-17).** This list is as of 2026-08-21 and predates Waves 0 and 1, the Render
+> move and the partner direction. The live task list is the plan file named in the 2026-12-17 block
+> at the top; the evidence-level backlog is `AGENTS.md`. Several items below are checked off in
+> `AGENTS.md` and in code (sign-off enforcement shipped as ADR 0027, inert; storage is S3).
 
 Full cross-repo list lives in `../meru-core-fe/CLAUDE.md` §10. This is the
 backend half. State as of **2026-08-21**.

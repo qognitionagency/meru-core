@@ -1,5 +1,13 @@
 # Runbook — bring Meru back on Render
 
+> **Flag, 2026-12-17 (Jonas): this file says "every Vercel host answers 402" in three places (this header, section 1, section 10).
+> That is not true today.** `https://meru-core.vercel.app/api/v1/health` answered **200** with `"database":"up"`, `app.immistack.com`
+> and `meru-dashboard.vercel.app` serve pages, and the `app.immistack.com` bundle calls the Vercel API. I have not rewritten those
+> passages: the 402 may have been a billing state that was lifted, and the real question (which host is production) is open.
+> Evidence and the recommended cutover: [`vercel-vs-render-production.md`](vercel-vs-render-production.md). "There is no Vercel to
+> fall back to" (section 10) is **also** unproven: a working Vercel deployment exists, on older code and different secrets, and is
+> not a safe fallback for the reasons in that file.
+
 **Reader:** the operator (or an engineer acting for them) standing the platform back up after Vercel
 was disabled (every Vercel host answers HTTP 402 `DEPLOYMENT_DISABLED`). You have a Render account,
 a GitHub account with admin on `qognitionagency/meru-core` and `qognitionagency/meru-core-fe`, and the
@@ -332,13 +340,15 @@ never paste them into chat, a ticket or a CI log):
 | `JWT_SECRET` | Fresh random, 48+ bytes. Never `generateValue`. Boot refuses without it. |
 | `JWT_EXPIRATION` | e.g. `1h` (prior blueprint value). |
 | `CRON_SECRET` | Fresh random. Both crons and the API read it from this one group, so they cannot disagree. Blast radius: the cron containers can also read every other group variable. Accepted for simplicity; split a `meru-cron` group if that is not acceptable. |
+| `APP_URL` | **Required for any email link (changed 2026-12-17).** The absolute http(s) origin of the product app **this API serves**: dev API, the dev ImmiStack origin; production API, the production ImmiStack origin. It is the **only** source of an invite, signup-invite, welcome or password-reset link (`src/core/mail/mail.service.ts`). There is no fallback host any more (the old default, `https://app.immistack.com`, sent dev links to production). Unset, or not an absolute http(s) URL (`app.immistack.com` with no scheme counts as unset), means **no link is built and no such email is sent**, the boot log prints an error naming `APP_URL`, and operator responses carry `inviteUrl: null` with `inviteUrlErrorCode: "INVITE_LINK_UNAVAILABLE"` and, for a `platform_admin` only, an `inviteUrlError` that names the variable. **`render.yaml` does not declare it** (`grep -nw APP_URL render.yaml` finds nothing, 2026-12-17), so a blueprint sync leaves it unset: add it by hand, per environment, before the first invite. Do not share one value across dev and production. `[UNVERIFIED: whether it is set on either live API; Render environment values were not read.]` |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins of the three Render frontends **once their URLs exist** (§7). Additive to a built-in list. No hostname is hard-coded in the blueprint because none could be verified. |
 | `DOCUMENT_ENCRYPTION_KEY` | The **forced re-key** from the §1 ruling, entered at §4 step 8. **Required: with `NODE_ENV=production` the API refuses to boot without it** (empty counts as unset). There is no production default; the public fallback string applies outside production only. Do not carry over the Vercel-era value: it is treated as exposed, and you do not hold it anyway. Keep your own copy, because nothing in the database records it, and do not change it again once real documents exist (§1 ruling, item 5). |
 | `CREDENTIALS_ENCRYPTION_KEY` | Per the §1 gate. **Required at boot in production, and must be 32+ characters: a shorter value (e.g. 10 characters) REFUSES TO BOOT** with `length must be at least 32 characters long`. The same floor is also enforced when a connector credential is stored. |
 
 **Needed for specific capabilities (unset = that capability reads unconfigured; see `GET /api/v1/health`)**
 
-`RESEND_API_KEY`, `RESEND_FROM` (not `MAIL_FROM`; and the Resend account must have a verified domain — see `email-delivery.md`), `APP_URL`,
+`RESEND_API_KEY`, `RESEND_FROM` (not `MAIL_FROM`; and the Resend account must have a verified domain — see `email-delivery.md`),
+(`APP_URL` is no longer in this list: it is required above.)
 `BASE_DOMAIN`, `MAX_FILE_SIZE`, `RATE_LIMIT_TTL_MS`, `RATE_LIMIT_MAX_GLOBAL`, `RATE_LIMIT_MAX_IMMIGRATION`,
 `RATE_LIMIT_MAX_BANKING`, `AWS_REGION`, `AWS_S3_BUCKET`, `AWS_S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET`,
@@ -613,6 +623,7 @@ is `off`, so creation builds once; later pushes deploy nothing.
 | `Nest application successfully started` | present | Absent after the route table printed = DI fault. Read the stack above. |
 | `Config pack loader skipped (SKIP_CONFIG_PACK_LOADER=true)` | present | Absent: the variable did not apply. |
 | `Rate limiting: global=` | present | |
+| `APP_URL is not set to an absolute http(s) URL` (an **error** line at boot, from `MailService`) | **absent** | Present = `APP_URL` is unset or malformed on this API: no invite, signup, welcome or reset email will be sent, and `[mail-link-unconfigured] ... to=j***@host` lines will follow each attempt. Set `APP_URL` (§3), redeploy. After the first real invite, open the emailed link and check its host is **this environment's** app. |
 | `INTERNAL_SCHEDULER is off - processor loop disabled; /jobs/tick drains the queue.` (the dash may print as an em dash) | present, once, at boot | Absent, with `Processing job:` lines that no tick request explains = the loop is on (`INTERNAL_SCHEDULER=on` or a different value reached the process). Set it to `off`. A value like `true` stops boot instead, with a Joi message naming `INTERNAL_SCHEDULER`. |
 | Boot fails with `DOCUMENT_ENCRYPTION_KEY` or `CREDENTIALS_ENCRYPTION_KEY` ... `is required`, **or** `CREDENTIALS_ENCRYPTION_KEY` ... `length must be at least 32 characters long` | **absent** | Present = the key is missing or empty in `meru-secrets` (`is required`), or `CREDENTIALS_ENCRYPTION_KEY` is under 32 characters (`length must be at least 32 characters long`). The deploy never turns healthy and Render cancels it after 15 minutes. Fix the value in the group, then Manual Deploy. |
 | (after step 9) a document read with a staff token **and** one with a client token that owns a document, on `GET /documents/<id>`, `GET /documents/<id>/versions` and `GET /documents/<id>/versions/<versionId>` | no `encryptionKey` in any of the three bodies. Check: `curl -sS -H "Authorization: Bearer $TOKEN" $API/api/v1/documents/<id>/versions \| grep -c encryptionKey` prints `0` (`$TOKEN` from your own login; never paste it into a log) | Non-zero = Luke's fix is not what is running. Stop, suspend, tell Anton. Needs a document with at least one version: if §1 (a) showed none, this check proves nothing and the evidence is `document-version-key.spec.ts` plus the step 9 count. `DocumentHubService.getEntityDocuments` and `getDocumentsByIds` also load `versions`; `[UNVERIFIED: which HTTP routes return those loads; not traced]`. |
@@ -700,7 +711,36 @@ until `POST /jobs/watchlist-ingest`, `Authorization: Bearer <CRON_SECRET>`), Res
 ## 9. Pack reload (changes behaviour; deliberate)
 
 `POST $API/api/v1/jobs/packs/reload` with `Authorization: Bearer <CRON_SECRET>` — enables rules and the VAC gate that have
-never run on live data. Do it once, on purpose, after §8 passes. Then `SELECT code, version FROM config_packs`.
+never run on live data. **Added 2026-12-17:** the reload also arms the server-side payment gate (ADR 0030) for firms pinned to
+`au-immigration` (pack 2.9.0 declares `stageAttribute`, `clientAttribute` and `paymentGate`), switches the card-data guard to
+`block` (immigration 2.11.0), and makes the pack's `lockedWhen: true` VAC keys refuse generic writes. Do it on dev first. Do it once, on purpose, after §8 passes. Then `SELECT code, version FROM config_packs`.
+
+---
+
+## 9b. Scheduler: one driver
+
+**Decision (2026-12-17, Jonas; plan task 0.4): the Render cron services in `render.yaml` are the only scheduler.**
+`.github/workflows/cron.yml` has no `schedule:` trigger any more; it is a manual break-glass dispatch.
+
+| Option | Verdict | Why |
+|---|---|---|
+| **Render crons** (`meru-core-tick-fast` every minute, `meru-core-tick-daily` 02:00 UTC) | **Chosen.** | Reach the API over Render's private network, secret stays inside Render, a failed call shows as a failed cron run on the Render page, one-minute cadence the code was designed for. |
+| GitHub Actions `cron.yml` every 5 minutes | Rejected as the driver. | Finest granularity 5 minutes and best-effort; GitHub disabled it for inactivity (it will do so again); the secret leaves Render; it was already failing before it was disabled (last run 2026-11-16, failed). Keeping it scheduled alongside the Render crons gives two drivers, double load and no way to tell which one works. |
+| Vercel crons in `vercel.json` (`0 2` daily, `0 3` "fast" daily) | Must stop with the Vercel backend. | A third driver if the Vercel deployment is still live. `[UNVERIFIED: whether they still fire; check the Vercel dashboard, project meru-core, Settings, Cron Jobs]`. Retiring the Vercel backend ([`vercel-vs-render-production.md`](vercel-vs-render-production.md)) removes it. |
+
+**What is true today (measured 2026-12-17):** the free plan has no cron services, so on Render **nothing calls `/jobs/tick`**. The
+Render crons only exist once the plan is paid (section 0b). Until then the choice above changes nothing at runtime; it
+guarantees that turning the paid plan on does not create a second driver.
+
+**Rules that keep it at one:**
+1. Do not re-add `schedule:` to `cron.yml` unless the two Render crons are removed from `render.yaml` in the same change.
+2. `INTERNAL_SCHEDULER` stays `off` (section 0 and `render.yaml`).
+3. The manual dispatch needs repository variable `JOBS_TICK_BASE_URL` and secret `CRON_SECRET` of **the same environment**. It has no
+   default host and refuses any `*vercel.app*` host. `[NEEDS DATA: whether either is set; gh variable list showed none on 2026-12-17, secrets are not readable]`
+4. GitHub shows the workflow as `disabled_inactivity`: `gh workflow enable "Scheduled jobs"` before a manual dispatch.
+
+**Verify once the paid plan is on:** Render dashboard, `meru-core-tick-fast`, Events: a run each minute, status Succeeded; then with a
+`platform_admin` token `GET /api/v1/jobs/status` shows each job's last run advancing and no `lastError`.
 
 ---
 

@@ -35,7 +35,10 @@ core both live in this repo; the frontend app docs link to the ADR rather than r
 
 ## Index
 
-Verified against `docs/adr/` on disk, 2026-09-10.
+Verified against `docs/adr/` on disk, 2026-12-17 (Kyle): every file `0001`–`0030` has a row, plus `0035`
+written the same day, plus the reserved numbers `0031`–`0034`, which have no file yet. **`0028`, `0029`,
+`0030` and `0035` are untracked in git on branch `phase2/hardening-1`** (`git status --short docs/adr`); none
+is merged and none has an Owen gate.
 
 | # | Title | Status | Owner |
 |---|---|---|---|
@@ -52,6 +55,10 @@ Verified against `docs/adr/` on disk, 2026-09-10.
 | [0011](0011-record-identity-and-unnamed-client-contract.md) | Record-identity contract: producers, guarantees, and the "unnamed client" renderer (FR-4.9) | **Server half implemented, uncommitted** — 2026-09-10. Frontend half NOT started | D3 (pack-load rejection) and D4's search-index title chain are in. **D1's `leads.service.ts` lift and D4's ten render sites are Mira's and are the half that actually stops new unnamed records.** D5 produces no code by design. Requires `quality` (Owen) + `secops` (Anton) for the pack-loader rejection path |
 | [0012](0012-better-auth-adoption.md) | Better Auth: decline replacement, defer partial adoption behind the ADR 0002 seam | Proposed — 2026-09-10, not merged | Corrects two of 0002's `[UNVERIFIED]` items; freezes the `scopeOf` contract as a written invariant. Requires `secops` (Anton) + `quality` (Owen) |
 | [0013](0013-immistack-vertical-database.md) | ImmiStack's own database: what stays on the control plane, and what has to be true before `forVertical()` is activated | Proposed — 2026-09-10, not merged | Blocks activation on a Neon repoint; `audit_logs` never splits. Requires `secops` (Anton) + `quality` (Owen) |
+| [0014](0014-task-board-ordering.md) | Task board ordering: fractional positions, server-resolved moves, compare-and-set | Proposed — 2026-09-10, not merged | Relates to 0007 D3. Requires `quality` (Owen). The plan's HubSpot table lists "task board ordering: build or hide" against it |
+| [0015](0015-appointments-and-calendar-integration.md) | Appointments: Meru owns the booking record; a provider owns only the mirror | Proposed — 2026-09-10, not merged | 0022 adopts its `appointments` schema verbatim. Requires `secops` (Anton) |
+| [0016](0016-partner-referral-portal-and-commission.md) | Referral portal and commission (titled "Partner/referral portal" on disk) | Proposed — 2026-09-10, not merged | **Its role is renamed `referrer` by 0028 D8**, because "partner" now means the reseller tier. The text edit to 0016 follows 0028's gate. Requires `secops` (Anton), blocking |
+| [0017](0017-consent-retention-and-automated-decision-disclosure.md) | Consent, retention, and the automated-decision disclosure | Proposed — 2026-09-10, not merged | The plan's task 2.17 (disclosure in force since 2026-12-10) depends on it. Requires `secops` (Anton), blocking |
 | [0018](0018-scheduled-job-tenant-context-and-scope-evidence.md) | Scheduled jobs: system-context tenancy (`runTenantBoundSweep`), scope evidence in `job_runs`, automated-actor attribution | Proposed — 2026-09-16, not merged | Seven of the eight jobs named in `NEXT-SESSION.md` §2c actually need the fix — `regulatory-radar` touches no tenant data. Requires `quality` (Owen) + `secops` (Anton) |
 | [0019](0019-firm-editable-document-templates.md) | Firm-editable document templates (FR-6.15–6.18, FR-6.22): tenant overrides on top of pack templates, `firmEditable`/`locked` pack fields protecting statutory content, never a replacement of the pack | Proposed — 2026-09-17, not merged | Two new RLS tables (`tenant_document_templates`, `tenant_document_template_versions`); no loader key-list change (`documentTemplates` already declared). Requires `quality` (Owen) + `secops` (Anton) |
 | [0020](0020-document-send-for-assent.md) | Document send-for-assent (FR-6.19–6.21, E13/E14): `draft → sent → viewed → accepted \| declined \| cancelled` wrapped around the existing `AcceptanceService`/`isSignature: false` record, per operator decision PD-3 | Proposed — 2026-09-17, not merged | New RLS table `document_send_requests`; reuses `PaymentsService.resolveClientUserId` across module boundary — confirm no `BillingModule`↔`DocumentsModule` cycle before wiring. The own-scope check on `/view`/`/accept`/`/decline` is this set's highest-risk item (sixth instance of the recurring client-isolation defect class if missed). Requires `quality` (Owen) + `secops` (Anton) |
@@ -62,6 +69,15 @@ Verified against `docs/adr/` on disk, 2026-09-10.
 | [0025](0025-document-review-state-machine.md) | Document review state machine (E19): `uploaded → under_review → approved \| rejected`, reviewer + reason, tied to the three-valued checklist | Proposed — 2026-09-17, not merged | New `documents` columns + `CHECK` constraints, two new staff-only routes, pack `compliance.documentReview.rejectionReasons[]`. **Numbered 0025, not the next free slot after 0018** — 0019–0021 were claimed by concurrent ADR work in the same session; see the numbering note below. Requires `quality` (Owen) + `secops` (Anton) |
 | [0026](0026-vac-card-authority-and-self-report.md) | VAC card authority, PAN redaction guard, and the client self-report route (E22) | Proposed — 2026-09-17, not merged | **Extends ADR 0008, does not replace it** — implements 0008's D3/D4 (still unbuilt) and closes 0008's two open implementer items by replacing generic-PATCH/comment writes with five dedicated, audited `/crm/entities/:id/vac/*` routes. No migration required. Requires `quality` (Owen) + `secops` (Anton) — mandatory, first generic card-data detector and a new client-writable route on a money-integrity record |
 | [0027](0027-workflow-signoff-enforcement.md) | Workflow sign-off enforcement (E23), gated on the practitioner-credential column | Proposed — 2026-09-17, not merged | **Narrows ADR 0001 §7** — adopts its pack schema / gate placement / `signedOffBy` history field, but gates on `practitionerCredential IS NOT NULL` (already shipped) via a live DB read, not on matching a pack `signOffRole` against the still-unbuilt `User.verticalRoles`. No migration required — `permissions`/`history` are already jsonb. Requires `quality` (Owen); `secops` (Anton) recommended, not mandatory |
+| [0028](0028-partner-tier-and-tenancy-hierarchy.md) | Partner tier and tenancy hierarchy: a partner is a tenant with `kind = 'partner'`, read-only signed database logins are the wall, single-use audited gateways are the door, firm-granted time-limited read-only access replaces impersonation | Proposed — 2026-11-17; three security reviews (Anton, C1–C33, APPROVE WITH CONDITIONS); **fourth amendment 2026-12-17** (Kyle) against the operator's 2026-12-17 decisions: AI not a gate, **D12 brand and domains** (brand table with partner-bounded firm overrides, `tenant_domains` with a unique index and DNS ownership proof, per-partner app host and sending domain), the D8 lead-intake rename target corrected to `referredBy`, and §6A implementation order. Untracked, not merged | **Owen gates next** (none yet). Anton re-reviews D12 and the D8 correction. Supersedes nothing; decides what 0024 D5 deferred; amends 0016 (D8) |
+| [0029](0029-hosting-region-and-data-residency.md) | Hosting region and data residency: United States, disclosed country by country, kept movable | Proposed — 2026-11-17, amended after Anton's review. Untracked, not merged | `GET /tenant/hosting` (D2) is **not built** (grep, 2026-12-17). 0035 S2 collects the D4 acknowledgement through it. Requires Owen |
+| [0030](0030-server-side-payment-gate.md) | Server-side payment gate: one function on both stage-write paths, declared by the pack | **Accepted — 2026-12-17 (operator)**; proposed 2026-11-17. Not yet on `main`. Implemented in the working tree on `phase2/hardening-1` (`src/billing/payment-gate.service.ts` and specs, untracked) | This is the on-disk 0030. The roadmap's "ADR 0030, partner and firm overrides" is **0034** — see the number map below. Requires Owen; Anton recommended |
+| 0031 | *Reserved.* Partner brand presentation and delivery: token vocabulary, mail layout, PDF letterhead, TLS automation, bounce and complaint handling | Unwritten | Bound by 0028 D12, which already decides where brand lives, the cascade, domain ownership and the sending-domain rule. Cited as "ADR 0031" by 0028 §9 and 0029 D4 |
+| 0032 | *Reserved.* Plans, metering, partner billing | Unwritten; **off Stage 1 by decision** (first invoice by hand) | Cited by the roadmap Phase 5, the 2026-12-17 plan, 0028 D4/D6/§9 |
+| 0033 | *Reserved.* AI: provider registry, checked citations, evaluation | Unwritten; **off the critical path since 2026-12-17 ("ship without AI first")** | Cited by the roadmap Phase 6, the plan, 0029 D5. 0029 D5's provider gate still governs switching any AI on |
+| 0034 | *Reserved.* Partner and firm overrides of pack settings, within what the pack allows | Unwritten | **The roadmap (Phase 5) calls this "ADR 0030"**; that number was taken on disk first. Must adopt or explicitly supersede 0028 D12's override mechanism |
+| [0035](0035-firm-setup-wizard-contract.md) | Firm setup wizard contract: nine steps, each saved by its own route, status derived from data, resume from the server; firm profile, banking details (encrypted, versioned, change-notified), HubSpot/CSV import through the pack's `importMappings[]` with an audited, stored plan | Proposed — 2026-12-17, untracked, not merged | Plan items 2.11–2.15. Depends on 0028 Release A and D12 (A2). Requires Owen; **Anton mandatory** (banking, import write path) |
+| [0036](0036-record-stage-and-field-contract.md) | Record stage and field contract: one stage location (the pack's `stageAttribute`); a move may not pass a payment-gated step the gate would refuse; a gated step with no charge raised (operator decision: refuse until raised or waived, or raise automatically); client facts flat at the pack's declared keys, `required` reported not enforced; submission date as server stamp plus staff-entered date; platform-admin cross-firm billing and queue read under `runAsGod`, and staff versus client counts | **D2, D3 (option A) and D3a accepted by the operator 2026-12-17**; D1, D4–D6 Proposed (Owen, Anton). Untracked, not merged | Amends 0030 D1a (step order), takes up four items 0030 §5 deferred. One migration (`M-0036a`, copy-only backfill with `down`). Requires Owen; Anton for D3 and D6 |
 
 > **Numbering note, 2026-09-17, updated.** Two ADR-writing passes ran concurrently in this
 > session: one on templates/payments/appointments/case-conversion
@@ -75,15 +91,40 @@ Verified against `docs/adr/` on disk, 2026-09-10.
 > **`0023` is claimed** by `0023-neon-better-auth-federation-rollout-and-control-centre.md`.
 > **`0024` is written** (2026-11-17) as `0024-platform-groundwork-apps-snap-on.md`, taking up the
 > reservation 0023 D9 made: it decides the verticals registry and defers the `app_builder` role and
-> the partner tier with explicit triggers. The next free number is `0028` — check this directory
-> immediately before taking any number, the same discipline that produced this note in the first
-> place. Whoever merges both passes should confirm no further
-> collision exists and remove this note once it is no longer live information.
+> the partner tier with explicit triggers. **As of 2026-12-17 the next free number is `0037`** (`0031`–`0034`
+> are reserved, see the number map below; `0035` and `0036` are written). Check this directory immediately before taking
+> any number, the same discipline that produced this note in the first place.
 >
-> **Index gap, noted 2026-11-17, not fixed here:** `0014`–`0017` exist on disk
-> (`0014-task-board-ordering.md`, `0015-appointments-and-calendar-integration.md`,
-> `0016-partner-referral-portal-and-commission.md`,
-> `0017-consent-retention-and-automated-decision-disclosure.md`) and have no row in the table above.
+> *The 2026-11-17 "index gap" note (0014–0017 had no row) is closed: rows added 2026-12-17.*
+
+## Number map: what the roadmap's ADR numbers mean (2026-12-17)
+
+Two documents numbered ADRs before they were written, and they disagreed with each other and with the disk:
+the roadmap (`~/.claude/plans/read-render-com-agents-md-and-set-enchanted-robin.md`) and ADRs 0028/0029.
+**Rule applied: a number on disk keeps its meaning; a number already cited by a written ADR keeps the meaning
+that ADR gave it; only a citation that collides with the disk moves.** Exactly one citation moved.
+
+| Number | Means | Written? | Cited with this meaning by | Reads differently in |
+|---|---|---|---|---|
+| 0028 | Partner tier and tenancy hierarchy | yes | roadmap Phase 2; plan 1.1, 1.4; 0029 | — |
+| 0029 | Hosting region and data residency | yes | roadmap Phase 2; 0028 §9 | — |
+| 0030 | Server-side payment gate | yes (2026-11-17) | 0028 §10 (unnumbered there); plan 0.1 | **roadmap Phase 5, line 139** ("ADR 0030, partner and firm overrides"): read that as **0034** |
+| 0031 | Partner brand presentation and delivery: token vocabulary, mail layout, PDF letterhead, TLS automation, bounce and complaint handling | no, reserved | 0028 §9 ("partner brand and custom domains"); 0029 D4 ("a rebrand must not remove the disclosure") | The storage, cascade, domain-ownership and sending-domain decisions 0028 §9 handed to 0031 were **pulled forward into 0028 D12** on 2026-12-17, because the partner tier cannot ship safely without them. 0031 keeps the presentation half and is bound by D12. 0029 D4's constraint is written into D12 |
+| 0032 | Plans, metering, partner billing | no, reserved | roadmap Phase 5; plan Stage 1 note; 0028 D4, D6, D11, §9 | — |
+| 0033 | AI | no, reserved | roadmap Phase 6; plan; 0029 D5 | — (off the critical path since 2026-12-17) |
+| 0034 | Partner and firm overrides of pack settings, within what the pack allows | no, reserved | — | roadmap Phase 5 calls it 0030 |
+| 0035 | Firm setup wizard contract | yes (2026-12-17) | plan 2.11–2.15 (unnumbered there) | — |
+| 0036 | Record stage and field contract; platform cross-firm metrics read | yes (2026-12-17) | — | — |
+
+Whoever next edits the roadmap should change its line 139 from "ADR 0030" to "ADR 0034", then delete the
+"Reads differently" entry on the 0030 row.
+
+## Reading notes
+
+**0028 and 0035 are one change seen from two ends.** 0028 creates the firm (partner gateway G2, first admin
+by emailed invitation) and decides where brand, domains and the partner's override bounds live (D12). 0035
+starts after the first firm admin has accepted that invitation: it creates no tenant, and its brand step writes
+only what D12 lets the partner's firms override. Read 0028 D6 and D12 first.
 
 **Reading `main`'s money model:** the ADR to cite for `vacStatus`, `vacSettlementMode`,
 card-authority/PAN redaction and the duty floor is **0008**, not 0001. `0001` is the practice-role

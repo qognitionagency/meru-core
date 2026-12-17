@@ -14,6 +14,13 @@ pressure, by someone who cannot ask a question.
 | [`provision-a-database.md`](provision-a-database.md) | engineer standing up or recovering a Postgres | New vertical database (ADR 0013), control-plane recovery, a throwaway environment, or any `rls:verify` failure |
 | [`email-delivery.md`](email-delivery.md) | whoever owns "the invite never arrived" | An invite/reset did not arrive, or you are trying to onboard the first real customer |
 | [`render-deploy.md`](render-deploy.md) | operator standing the platform up on Render after Vercel was disabled | First deploy, env group, crons, smoke checks, rollback; includes the unresolved encryption-key gate |
+| [`environments.md`](environments.md) | operator or engineer shipping to dev or production | Which branch, service, database and secret belongs to which environment; migrations, pack reload, rollback, what is in `_backups` |
+| [`first-customer-readiness.md`](first-customer-readiness.md) | operator signing off the first outside login | The 38-row checklist with each row's state and evidence |
+| [`vercel-vs-render-production.md`](vercel-vs-render-production.md) | operator deciding which backend is production | Two backends answer; evidence, risk of two writers on one database, recommended cutover and rollback |
+| [`trust-proxy-hops.md`](trust-proxy-hops.md) | engineer setting `TRUST_PROXY_HOPS` | The rate limiter and sign-in limiter appear to key on a shared proxy address; the procedure to measure the real hop count on dev |
+| [`backup-and-restore.md`](backup-and-restore.md) | whoever must take, verify or restore a production backup | Before any production migration; before real client data; after any data-loss suspicion. Includes the row-count comparison |
+| [`secrets-rotation.md`](secrets-rotation.md) | whoever must rotate a credential | A leak, a departure, a schedule. Names and effects only; encryption keys are not rotatable |
+| [`incident-and-on-call.md`](incident-and-on-call.md) | whoever is woken because the platform may be down | The `/health/ready` monitor to create, the first ten minutes, triage, severity. Who is paged is `[NEEDS DATA]` |
 
 ## Required of every runbook here
 

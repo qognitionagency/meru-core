@@ -1,5 +1,63 @@
 # AGENTS.md — where Meru Core actually stands
 
+> ## 2026-12-17: direction, state, and what is stale below
+>
+> **Plan (merged findings, decisions, task list):**
+> `~/.claude/plans/reflective-sprouting-storm-of-22a83e6e-4b3b-44d3-abce-bf6173b99a2d.md`.
+> Resume point for a new session: `../NEXT-SESSION.md`. Release history: [CHANGELOG.md](CHANGELOG.md).
+>
+> **Direction (operator, confirmed 2026-12-17):**
+> - Meru is handed to a client as a **white-label partner on the shared platform**. Order: a stable
+>   platform and operator dashboard first, so the operator can onboard the partner; then ImmiStack
+>   under the partner's brand, onboarded by the partner for Australian immigration firms.
+> - **The partner tier is being built now.** Four levels: Meru admin, partner, firm, users. It does not
+>   exist in code: `src/iam/entities/tenant.entity.ts` has no `kind` or `partnerId` (grepped 2026-12-17).
+>   Design: ADR 0028 (`docs/adr/0028-partner-tier-and-tenancy-hierarchy.md`, untracked, Proposed).
+> - **Ship without AI first.** Overrides the older "AI is a gate for the first partner sale".
+> - **Firms are replacing HubSpot** (day one: contacts and pipeline, forms and lead capture), with
+>   **one firm setup wizard** (import, brand, banking details, firm profile).
+> - **GovX is paused. The marketing site is undecided.** Real client data only once the Stage 0 gates
+>   in the plan are met.
+>
+> **State measured 2026-12-17:**
+> - Hosting: Render, Ohio, free plan. Dev = branch `staging` (auto-deploy), production = `main` (by hand).
+>   Source: `docs/runbooks/environments.md`. **`meru-core.vercel.app` still answered 200 and
+>   `app.immistack.com` was still served by Vercel. Both were answering; which is production is being
+>   settled (plan task 0.2).** Older sections below that describe Vercel as the host are marked stale.
+> - Both Render APIs serve **291 paths / 346 operations**; `src/migrations/` holds 52 migrations and both
+>   databases report 52 applied (`environments.md` §1, measured 2026-11-17).
+> - `main` = `staging` = `wave0/back-online` = `1630214`. Branch `phase2/hardening-1` holds **126 changed
+>   paths, uncommitted** (`git status --short | wc -l`, 2026-12-17; it was 84 at the first count that day).
+>   **Corrected later on 2026-12-17:** it has since passed the code gate (Owen), per the request that asked
+>   for this update `[UNVERIFIED: verdict not read by me]`. The earlier "not yet reviewed" no longer holds.
+> - `npm test` on that working tree, run 2026-12-17: **200 suites / 2,223 tests, all passing** (re-run, do not
+>   quote). It read 188 / 2,088 earlier the same day, before 19 failing tests in two VAC suites were fixed.
+> - **The app was not booted locally on this tree.** The local `.env` points at the production database
+>   (`docs/runbooks/environments.md` section 1); do not boot it with that file. Nothing here ran against dev.
+> - **New deploy prerequisite: `APP_URL`** (item 18 below). Unset means no link and no mail. Not in `render.yaml`.
+> - Nothing is signed off: `docs/runbooks/first-customer-readiness.md` 0 of 38 rows done as written (plan).
+>
+> **Open items I verified against code today (not new, but still true):**
+> - `POST /billing/usage` and `POST /billing/credits` are open to firm staff
+>   (`src/billing/billing.controller.ts`, `@Roles(STAFF, FIRM_ADMIN)`). Plan: close before partners exist.
+> - `dataResidency: "AU"` is still in `packages/config-packs/verticals/immigration.json:763`. Wrong; hosting
+>   is the United States. Never write "data stays in Australia".
+> - Error `helpUrl` still points at `docs.meru.dev` (`src/core/filters/http-exception.filter.ts:194`).
+> - The cross-firm document-fingerprint check (`seenHashes`) is still in `HEAD`'s
+>   `src/ai/engines/doc-intel.engine.ts:187` and **removed only in the uncommitted working tree**
+>   (item 11 below). Not shipped.
+> - `.github/workflows/cron.yml:60` calls `meru-core.vercel.app`; `render.yaml` defines two cron services
+>   that do not exist on Render (`environments.md` §1). On the free plan nothing calls `/jobs/tick`.
+> - `docs/runbooks/environments.md` §5 reports the append-only `audit_logs` trigger is absent on dev and
+>   production. `[UNVERIFIED: not queried by me.]` Verify before quoting CLAUDE.md §5.4.
+> - `.env.example` (line 285) still tells readers to run `provision-rls-role.js --write-env`. Do not.
+>
+> **Stale below, do not quote:** everything dated 2026-09-10 or earlier that names Vercel as the host,
+> "286 paths / 341 operations", "47 migrations", "3 live / 11 unconfigured" as the single current figure
+> (dev reads 1 live / 13 unconfigured, production 3 / 11, per `environments.md` §1), and the
+> "Resuming after 2026-09-10?" note, which pointed at a `NEXT-SESSION.md` that has since been rewritten.
+
+> **[STALE 2026-12-17: `../NEXT-SESSION.md` was rewritten on 2026-12-17; the description below is of the 2026-09-10 version. Use the block above.]**
 > **Resuming after 2026-09-10?** Read `../NEXT-SESSION.md` in the workspace root
 > first — it carries the exact commits, the five operator-only actions still
 > outstanding (Resend domain verification above all, which blocks onboarding any
@@ -1661,6 +1719,345 @@ branch is not a change the portals can see (`/api-json` is the check).
       document's payments with `{ tenantId, clientId: entityId }`, so it has
       the same raw-id mismatch for rows stored under the resolved `users.id`
       when generating against a person record. Rows that also carry the matter
-      `entityId` still match through the other branch. This is open.
+      `entityId` still match through the other branch. **Closed by item 14
+      below (2026-11-17, uncommitted).**
     - Spec: `src/billing/payments-client-resolution.service.spec.ts`
       ("reading by clientId").
+
+11. **2026-11-17 — ADR 0028 Release 0 (C11): the two live cross-tenant
+    oracles are closed.** *Not deployed* — uncommitted on branch
+    `phase2/hardening-1`. No migration.
+    - **`POST /iam/users/invite` (and the God View provisioning invite):** an
+      address that is already a user answers one **409** whichever tenant
+      holds it: "That email address is already registered. Use a different
+      address." (`INVITE_EMAIL_TAKEN`). It used to say "already exists in
+      this tenant" vs "already registered on the platform", which let a
+      `firm_admin` test whether someone was a user of another firm (§7 row 43).
+      Login was already identical for unknown and wrong-password addresses
+      (`validateUser` is a global lookup; one 401). Spec:
+      `src/iam/invite-cross-tenant-oracle.spec.ts`.
+    - **Document intelligence (`POST /engines/doc-intel`; nothing else calls
+      `DocIntelEngine` — uploads are not wired to it):** the `duplicate_document` fraud signal ("cross-
+      tenant duplicate detected", severity `high`) is **no longer raised**. It
+      came from a process-wide set of every document hash, so one firm learned
+      another firm held the same passport (§7 row 42). Removed rather than
+      re-keyed per firm. `contentHash` is still returned; the `FraudSignal`
+      type still lists `duplicate_document`, now produced by nothing.
+      Consumers: none read it (grepped all three apps 2026-11-17). Spec:
+      `src/ai/engines/doc-intel-cross-tenant.spec.ts`.
+
+12. **2026-11-17 — impersonation is read-only.** *Not deployed* —
+    uncommitted on branch `phase2/hardening-1`.
+    - **Any request that is not GET/HEAD/OPTIONS from an impersonation token
+      (`imp`) answers 403 `MER-AUTH-0017`** "Impersonation sessions are
+      read-only: this request would change data. …", before any route guard
+      or handler. Global (`ImpersonationReadOnlyGuard`, an `APP_GUARD` after
+      `GlobalAuthGuard`); the allowlist is **empty** — there is no
+      end-impersonation route (the token has no session or refresh token and
+      ends by expiring), and `POST /auth/logout` is `@Public`, so the guard
+      never sees an impersonated user there. Every workflow transition (not
+      just sign-off) and every record edit is therefore refused, so
+      `history[].triggeredBy` can no longer name a practitioner for an
+      operator's action. `MER-AUTH-0017` is the number ADR 0028 reserves for
+      read-only grant sessions.
+    - **`req.user.roles` never contains `platform_admin` under an
+      impersonation token** (`JwtStrategy.validate`). Covers PolicyGuard,
+      `@Roles`, the in-handler checks in `TenantProvisioningController.getStats`
+      and `ConfigPackController.forTenant`, and every `runAsGod` behind them.
+    - **Consumers (meru-dashboard, grepped 2026-11-17).** Only the dashboard
+      holds impersonation tokens, and its committed `lib/api/client.ts`
+      (a0eba45) sends every request with the impersonation token while a grant
+      is live. These calls now answer 403 `MER-AUTH-0017` if made during
+      impersonation: `POST /billing/plans`, `POST /billing/subscriptions`,
+      `POST /config-packs`, `PUT /config-packs/:id`,
+      `POST /config-packs/:id/promote`, `POST /config-packs/:id/promote-all`,
+      `PUT /config-packs/:id/deactivate`, `DELETE /config-packs/:id`,
+      `POST /config-packs/pin/:tenantId`,
+      `DELETE /config-packs/pin/:tenantId/:packId`,
+      `POST /platform/config-packs/reload`, `PUT /feature-flags/:key`,
+      `POST /tenants`, `POST /tenants/check-slug` (a read sent as POST),
+      `PUT /tenants/:id/entitlements`, `POST /tenants/:id/impersonate`
+      (already 403), `POST /platform/jobs/:job/run`,
+      `POST /tenants/:id/admin-invite/resend`. Most were already refused by
+      role. The meru-core-fe **working tree** (uncommitted) already refuses
+      non-GET client-side while impersonating
+      (`IMPERSONATION_READ_ONLY`), which matches. The Next session routes
+      (`/api/session`, `/api/session/refresh`) use the operator's refresh
+      cookie, not the impersonation token, and are unaffected.
+    - Specs: `src/iam/impersonation-read-only.spec.ts` (behaviour, plus
+      reflection that the guard is global, ordered after `GlobalAuthGuard`,
+      and the allowlist is exactly empty).
+
+13. **2026-11-17 — ADR 0030 server-side payment gate (D1–D6; D7 not
+    built).** *Not deployed* — uncommitted on branch `phase2/hardening-1`.
+    No migration. **Armed only for firms on a pack that declares it
+    (`au-immigration` 2.9.0) and only after a pack reload; see the struck
+    "why it is inert" bullet below (corrected 2026-12-17).**
+    - **`POST /workflows/instances/:id/transition`:** leaving a gated stage
+      with an outstanding charge is now **409 `MER-RES-0006`** with
+      `details { gate, path, recordId, fromStage, toStage, reason
+      (charges_outstanding | client_not_linked | record_unresolved),
+      clientScope (linked | not_linked | not_declared), overridable: true,
+      blocking[] {id, amountMinor (number), currency, status, description,
+      dueDate, entityId, atStep, planKey}, totals[] per currency,
+      truncated }` — **was 400** with a message summing across currencies.
+      **503 `MER-SRV-0005`** when the gate cannot be evaluated (no override).
+    - **`PATCH /crm/entities/:id`:** the same 409/503 when the PATCH moves
+      the pack-declared `stageAttribute` off a gated stage (backwards and
+      clearing included; moving into a stage and other edits never gated).
+      It checked nothing before.
+    - **Override:** `paymentGateOverride: { reason }` (10–500 chars) on both
+      bodies. `firm_admin` only — anyone else gets **403 `MER-AUTH-0009`**
+      even when the gate would not block (on PATCH, even when no stage moves).
+      Waives a 409, never a 503. **Audit order, corrected 2026-12-17
+      (request-row-first):** a strict `payment_gate_override_requested`
+      row (WARNING, `action: update`) is written before the change, and if it
+      cannot be written the change is refused (503 "Audit log unavailable —
+      change refused"); the CRITICAL `payment_gate_override` row
+      (`action: approve`, the "overridden" row) is written **only after the
+      save has landed**; if the save fails a WARNING
+      `payment_gate_override_not_applied` row is written instead. All three share
+      `context.changeId`; the second and third are best-effort. The log never
+      states a change that did not happen. (Earlier text here said the
+      CRITICAL row was written before the change; that was the first design.)
+      Never stored on the record.
+    - **`TransitionDto` now validates.** It had no class-validator
+      decorators, so under the global pipe (`whitelist` +
+      `forbidNonWhitelisted`) **every transition call that sent a body —
+      including `transitionId` — answered 400 "property transitionId should
+      not exist"** (reproduced against the real `ValidationPipe` options
+      2026-11-17). Only the bodiless auto-transition worked. After this ships
+      ImmiStack's `setMatterStage` transition call will start succeeding
+      (and running transition actions) where it used to be refused. Treat
+      that as a behaviour change and test the matter workspace.
+    - **STRUCK 2026-12-17: "why it is inert today".** This bullet said
+      `paymentGate`, `stageAttribute` and `clientAttribute` were not in
+      `pack.schema.ts` and the AU overlay did not declare them. Both are now
+      false: `pack.schema.ts` and `config-pack.schema.json` carry them
+      (`workflows[].stageAttribute`, `workflows[].clientAttribute`,
+      `steps[].paymentGate`), and `au-immigration` **2.9.0** declares
+      `stageAttribute: matter.stage`, `clientAttribute: matter.clientId` and
+      `paymentGate: true` on its three payment steps (`signup payment`, `apf`,
+      `department charge paid`). **What is still true:** it is armed only for a
+      firm that resolves that overlay (pinned to `au-immigration`) and only after
+      the packs are reloaded (`SKIP_CONFIG_PACK_LOADER`; nothing re-seeds on
+      boot). `[NEEDS DATA: tenant_config_pins for every ImmiStack tenant on dev
+      and prod.]` For a tenant on the base pack only the legacy
+      `paymentPlans[].blockProgressOnArrears` rule applies (with the 409 shape).
+      The loader refuses a pack that arms a gate without a `stageAttribute`, or
+      whose workflows for one type disagree (`stageBindingProblems`, was
+      `paymentGateBindingProblems`).
+    - **`atOrAfterSubmission` (ADR 0030 D1a, 2026-12-17).** Optional step key
+      marking steps at or after submission to the authority. Read by
+      `VacService` through `src/tenant/services/pack-stage-binding.ts`
+      (`stageBindingOf`) for alert-dismissal severity. A stage value that names
+      no step of the binding workflows is UNKNOWN, never "before submission".
+      The AU overlay flags `lodged`, `decision`, `art_review` and `closed`
+      (four flags, counted in `au-immigration.json`).
+    - **Stacking:** GRC packs declare no gate and no plans; a GRC transition
+      and a GRC PATCH read neither the record (transition) nor `payments`
+      (spec'd). The only added work on a GRC PATCH with `verticalAttributes`
+      is one pack read (`VerticalPackService` does not cache: pin lookup +
+      pack read).
+    - Specs: `src/billing/payment-gate.service.spec.ts`,
+      `src/workflow/workflow-payment-gate.spec.ts`,
+      `src/crm/crm-payment-gate.spec.ts`,
+      `src/tenant/services/config-pack-loader-payment-gate.spec.ts`. The
+      payments query was run against a real Postgres 17 (scratch, deleted).
+
+14. **2026-11-17 — generated documents carry the right charges (Owen's
+    F-A).** *Not deployed* — uncommitted on branch `phase2/hardening-1`.
+    - `POST /documents/generate/:templateKey`: the `payments` rows and
+      `paymentsTotal` are **inbound only** (outbound rows are no longer
+      listed or summed). On a **person** record: every charge stored under
+      the person id or the `users.id` it resolves to
+      (`PaymentsService.clientIdsForRead`, the ledger's own read). On any
+      **other** record: its own charges plus the client's charges attached
+      to no record, the client read from the pack's `clientAttribute` — so,
+      until ADR 0030's schema change lands, a matter still lists only its own
+      charges. A charge on another matter of the same client is not listed.
+    - **New 400:** a template that prints `paymentsTotal` over charges in more
+      than one currency is refused ("…charges are in AUD and NZD, and the
+      template prints a single total…"). Templates that do not print it are
+      unaffected.
+    - `assertOwnsEntity` still runs first. Spec:
+      `src/documents/document-generation-payments.spec.ts`.
+    - Not changed, flagged: `paymentsTotal` still includes `paid`,
+      `cancelled` and `refunded` rows.
+
+15. **2026-11-17 — invites on the strict audit path (ADR 0023 D14) and MFA
+    enrolment tenant-scoped (D15 item 5).** *Not deployed* — uncommitted on
+    branch `phase2/hardening-1`. No migration.
+    - `POST /iam/users/invite` (and provisioning's first-admin invite):
+      checks (role ceiling, credential pair, rate limit, uniqueness) → strict
+      `invite.issue.requested` row → `users` **`insert()` with a pre-assigned
+      id** and the invite token in **one transaction** → `INVITE_ISSUED`
+      (`context.event: invite.issued`) or `invite.issue.not_applied` →
+      mail → `invite.delivery` (`context.inviteSent`). **New 503** "Audit log
+      unavailable — change refused" when the request row cannot be written;
+      nobody is invited. A unique-index race is the same single 409.
+    - **New 429 `MER-RATE-0001`** on invite and `resend-invite`: more than
+      `INVITE_RATE_LIMIT_PER_HOUR` (20, `[UNVERIFIED: Anton to set]`) invite
+      tokens issued by the same actor in the same tenant in the last hour.
+      503 if the count cannot be read.
+    - `auditedChange` now records a `ConflictException` from the change as
+      `no_row_updated` (was `write_failed`).
+    - `POST /auth/mfa/setup` and `/auth/mfa/setup/verify` look the user up by
+      `{ id, tenantId }`; verify switches on with
+      `update({ id, tenantId, mfaEnabled: false }, { mfaEnabled: true })`, so
+      a double-submit is a 404 recorded `no_row_updated`. No response change
+      for a normal call.
+    - Consumers: immistack's `settings/audit` page will show an "Update" row
+      ("Invite requested for …") before each "Invite issued" row, and an
+      "Update" delivery row after it. No app handles the new 429/503 on
+      invite specifically. `resendInvite` is **not** yet on the strict path
+      (D14 item 6) — only the rate limit applies to it.
+    - Specs: `src/iam/invite-strict-audit.spec.ts`,
+      `src/iam/mfa-setup-tenant-scope.spec.ts`; reconciler map updated
+      (`invite.issue` → `invite.issued`).
+
+16. **2026-12-17 — VAC routes (ADR 0026) and the card-data guard v2.** *Not
+    deployed* — uncommitted on branch `phase2/hardening-1`. No migration.
+    - **Routes** under `/crm/entities/:id/vac/`: `self-report`
+      (`@Roles(CLIENT)` only), `verify`, `alerts/dismiss`, `card-authority`
+      and `card-authority/revoke` (firm_admin and staff). They are the only
+      writers of the VAC keys (`VacService`, `src/crm/vac.service.ts`);
+      generic PATCH refuses those keys (item 17).
+    - **Every write:** unlocked read and every refusal first, with no audit
+      row; a strict `<event>.requested` row (503 "Audit log unavailable"
+      if it cannot be written); then **one transaction** that re-reads the
+      record `FOR UPDATE` (`pessimistic_write`), re-asserts access and state
+      on the locked row, replaces only the one key the route owns, saves;
+      then a best-effort applied row, or `not_applied` on failure, all
+      sharing `context.changeId`. No other connection is taken while the lock
+      is held (a pool of one would deadlock). Before this, a client
+      self-report racing a staff verification wrote its stale copy back and
+      erased the verification.
+    - **Card authority `expiresAt` is capped**: the earlier of 30 days from
+      capture and the record's lodgement date; a caller may shorten it and
+      never extend it. The lodgement date is read from
+      `verticalAttributes.matter.lodgedAt`, **a path core names itself**
+      (`VacService.cardAuthorityExpiry`); no pack key binds it. This breaks
+      the 80/20 rule and is recorded, not fixed. Absent or unparseable means
+      30 days alone. **It also looks dead:** the pack declares `lodgedAt` at the
+      top level of a `case` (`immigration.json:2582`), not under `matter`, and
+      nothing in the three apps writes either (grepped 2026-12-17), so the
+      lodgement cap probably never applies. `[UNVERIFIED: not run.]`
+    - **Detector `card-data-detector@2`** (`src/common/card-data-detector.ts`):
+      Luhn-valid, 13 to 19 digits, spaces and hyphens tolerated, plus (new) a
+      card number followed in the same digit run by up to three groups of at
+      most four digits (CVV, expiry), redacted as one run. A CVV or expiry on
+      its own is not a signal. No BIN range check. **Measured false flags
+      (2026-12-17, throwaway script on synthetic random digits, not kept):**
+      a bare `ddd-ddd` BSB followed by an 8-digit account number, nothing
+      between them, was flagged in 2,006 of 20,000 trials (about 10 per
+      cent); the same pairs with "BSB" and "Account" labels between them, 0 of
+      20,000. Under `mode: block` that is a 422 on a comment or message a
+      firm meant to send. `[UNVERIFIED: the rate on real bank details; the
+      sample is uniformly random digits.]`
+    - **A caller-supplied `cardGuardScan`** in message metadata is dropped in
+      every mode (`ThreadService.send`), so a forged `{ hit: false }` is never
+      stored as if the guard had run. Mode, from the pack's
+      `compliance.cardDataGuard.mode`: the immigration pack 2.11.0 sets
+      `block`.
+    - Specs: `src/crm/vac-*.spec.ts`, `src/common/card-data-detector.spec.ts`,
+      `src/crm/comment-card-guard.spec.ts`,
+      `src/notifications/thread-card-guard.spec.ts`,
+      `src/tenant/services/card-data-guard.service.spec.ts`.
+
+17. **2026-12-17 — route-owned pack keys on the generic write paths.** *Not
+    deployed.* A pack field with `lockedWhen: true` is reserved for a
+    dedicated route (immigration 2.11.0 reserves `vacStatus`,
+    `vacVerification`, `vacEvidenceSubmission`, `vacCardAuthority`,
+    `vacAlertDismissals` on `case`). `src/crm/pack-field-locks.ts` is the one
+    reader.
+    - `PATCH /crm/entities/:id`: a body carrying one is **409** ("`<label>`
+      cannot be changed through this update. It is written only through its
+      dedicated route."). At save time `updateEntity` re-reads the row `FOR
+      UPDATE` and copies the route-owned keys from it, so a stale read cannot
+      write them back; only for an entity type whose pack declares one.
+    - `POST /crm/entities` and `POST /integrations/import/:key`: a new record
+      may carry such a key **only at the pack's declared `default`** and gets
+      the default when it omits the key; any other value is 409 (create) or a
+      `skip` row with the same text (import, shown in the dry run too). An
+      import row that **updates** an existing record may not carry one at all.
+    - **Known gaps, not fixed:**
+      1. **Import updates do not check conditional locks** (`lockedWhen: {...}`)
+         and do not run the payment gate: `ImportService.commit` merges
+         attributes with `entities.update`, and `import.service.ts` has no
+         reference to either (grepped 2026-12-17). An import can move
+         `matter.stage` off a gated stage or change a field the pack locks at a
+         stage.
+      2. **Keys the pack does not reserve are last-writer-wins.** The row
+         lock covers only route-owned keys; two concurrent PATCHes of an
+         ordinary key still overwrite each other.
+      3. **`matter.lodgedAt` is named in core** (item 16).
+    - Specs: `src/crm/crm-vac-keys-locked.spec.ts`, `src/crm/crm-vac-race.spec.ts`,
+      `src/integrations/services/import-route-owned-keys.spec.ts`.
+
+18. **2026-12-17 — mail links come from `APP_URL` alone.** *Not deployed.*
+    **Deploy prerequisite.**
+    - `MailService.appUrl` is `APP_URL` trimmed of trailing slashes, or null
+      if unset or not an absolute http(s) URL. **No fallback host** (the old
+      `https://app.immistack.com` default, and before it NXDOMAIN
+      `app.meru.com`, sent dev invite and reset links to production; found in
+      the partner-journey simulation on dev, 2026-12-17). A boot **error** line
+      names the variable.
+    - With it null: invites, signup invites, welcome mail and password resets
+      are **not sent** (`[mail-link-unconfigured]` error log with a masked
+      address). Operator responses carry `inviteUrl: null` plus
+      `inviteUrlErrorCode: "INVITE_LINK_UNAVAILABLE"` and `inviteUrlError`.
+      **Detail to operators only:** a `platform_admin` caller (and the
+      provisioning/admin-resend routes) gets the sentence naming `APP_URL`; a
+      tenant user (a firm_admin inviting staff) gets "The invite link could not
+      be created. Contact support."
+    - **`render.yaml` does not declare `APP_URL`**, and `.env.example:71` sets
+      it to the production app origin. Set it by hand per environment and say
+      so in every deploy (`docs/runbooks/render-deploy.md` section 3,
+      `environments.md` section 1). `[UNVERIFIED: whether it is set on either
+      live API.]`
+    - **Consumers:** the three apps must treat `inviteUrl: null` as a state, not
+      an error to swallow (see the 2026-12-17 entry in
+      `meru-core-fe/immistack/AGENTS.md`). Spec: `src/core/mail/mail-app-url.spec.ts`.
+
+19. **2026-12-17 — tenant routes tightened, and the operator override fixed.**
+    *Not deployed.*
+    - `PATCH /tenants/:id/upgrade` is **platform_admin only**, behind
+      `NoImpersonationGuard`, audited with a CRITICAL row under the target
+      tenant written before the change (old plan, new plan, actor). It had
+      no `@Roles`, so any signed-in role could change its own firm's plan,
+      unaudited. An unknown plan is a 400. It rewrites `settings.limits` and
+      `settings.features`, never the frozen `settings.modules` grant.
+    - `GET /tenants/:id/stats` is `@Roles(PLATFORM_ADMIN, FIRM_ADMIN, STAFF)`;
+      a `client` token now gets 403. Another tenant still needs
+      `platform_admin` and runs inside `runAsGod`.
+    - Tenant `:id` path parameters on `tenant-provisioning`, `operator`,
+      `platform` and `platform-documents` controllers are `ParseUUIDPipe`: a
+      malformed id is a 400.
+    - `PUT /tenants/:id/entitlements` (operator override): the plan-allowance
+      read that feeds the audit context now runs inside its own `runAsGod`
+      (CRITICAL row first). It ran on the operator's own tenant binding, where
+      FORCE RLS on `tenants` hid the target, so every real override answered
+      400 "Tenant not found".
+    - Specs: `src/iam/tenant-plan-upgrade.spec.ts`,
+      `src/iam/tenant-stats-roles.spec.ts`, `src/iam/tenant-id-param.spec.ts`,
+      `src/iam/operator-override-god-read.spec.ts`.
+
+20. **2026-12-17 — partner-journey simulation on dev: findings NOT yet fixed.**
+    The two backend defects it found (item 18, and the override 400 in item
+    19) are fixed in the tree. Still open:
+    - **A provisioned firm cannot complete onboarding.** The ImmiStack wizard
+      saves nothing for most of its steps and a firm admin created through
+      `POST /tenants` sees "already set up" (see
+      `../meru-core-fe/immistack/AGENTS.md`). The wizard is to be rebuilt
+      against `docs/adr/0035-firm-setup-wizard-contract.md`.
+    - **No logo upload exists.** `grep -rn -i logo src --include='*.controller.ts'`
+      finds no upload route; branding takes a `logoUrl` string.
+      `[UNVERIFIED: not exhaustive.]`
+    - **No read-only view of a firm for a support session.** The backend refuses
+      writes under an impersonation token (item 12); no screen uses a
+      per-request support token yet.
+    - **Billing and queue views for platform admins have no route.**
+      `src/billing/billing.controller.ts` and `src/queue/queue.controller.ts`
+      read only the caller's own tenant (`req.user.tenantId` / `@TenantId()`);
+      neither accepts a target tenant id.

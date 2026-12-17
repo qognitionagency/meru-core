@@ -529,8 +529,9 @@ tenancy is enforced there, derived from the code":
 |---|---|---|
 | `compliance.cardDataGuard.{mode, redactExtraction}` | `compliance` | Specified by ADR 0008 D4, unbuilt until this ADR ships the code that reads it |
 | `documentTemplates[].vac_card_authority` | `documentTemplates` | Pack authoring, per ADR 0008 D3 — not performed in this ADR, tracked as an implementation-brief item below |
+| `workflows[].steps[].atOrAfterSubmission` (boolean, optional) | `workflows` | **Added 2026-12-17, owned by ADR 0030 D1a** (the stage binding lives there). Read here only to set the audit severity of a reconciliation-alert dismissal (`VacService.dismissAlert`). Set on four AU steps and declared by no GRC pack. A stage it cannot place is unknown, so WARNING. Two changes for Luke are specified in 0030 D1a |
 
-No new top-level key. No change to the loader's persisted key list — both nest under keys already
+No new top-level key. No change to the loader's persisted key list — all three nest under keys already
 in `upsertPack` (`config-pack-loader.service.ts:439,466`).
 
 ---

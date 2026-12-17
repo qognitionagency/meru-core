@@ -146,6 +146,12 @@ whose password they had come to set. Fixed 2026-09-10 (`c2729d7`); before that, 
 was the same bug. **Both were found by clicking the link, not by reading the code — click
 the link.**
 
+> **Corrected 2026-12-17 (not in the scope I was given, but contradicted by `src/core/mail/mail.service.ts`).** The fallback
+> described in this paragraph and in the variable table below **no longer exists in the working tree** (uncommitted, branch
+> `phase2/hardening-1`). `APP_URL` is the only source of any link; unset or not an absolute http(s) URL means no link and no mail,
+> and operator responses carry `inviteUrl: null` with `inviteUrlErrorCode: INVITE_LINK_UNAVAILABLE`. What follows describes
+> what `main` does.
+
 **If the host is wrong:** `APP_URL` unset falls back to `https://app.immistack.com`, and the
 service warns at boot. The old fallback was `app.meru.com`, which is **NXDOMAIN** — an unset
 variable became a dead link rather than a loud failure. Set `APP_URL` explicitly per
@@ -275,7 +281,7 @@ link is genuinely convenient and carries no production credential.]`
 |---|---|---|
 | `RESEND_API_KEY` | `mail.service.ts` constructor | Mail disabled. `delivered: false`, nothing sent, recipient and subject logged with the **body withheld**. Capability `unconfigured`. |
 | `RESEND_FROM` | `mail.service.ts` constructor | Falls back to `Meru <onboarding@resend.dev>` — owner-only delivery. Capability `degraded`. |
-| `APP_URL` | `mail.service.ts` constructor | Falls back to `https://app.immistack.com`, with a boot warning. Every emailed link uses it. |
+| `APP_URL` | `mail.service.ts` constructor | **Working tree (2026-12-17): no fallback; unset means no link and no mail, boot error.** On `main`: falls back to `https://app.immistack.com`, with a boot warning. Every emailed link uses it. |
 | ~~`MAIL_FROM`~~ | **nothing** | No effect. Present in older docs only. |
 
 `vercel env pull` returns encrypted values **blank** — a pulled `.env` showing an empty

@@ -42,3 +42,34 @@ describe('AI routes — client-role reach', () => {
     await expect(as([PlatformRole.CLIENT], p.execute)).resolves.toBe(true);
   });
 });
+
+/**
+ * Anton, staging review 2026-12-17 (MEDIUM 8): a body `vertical` used to win
+ * over the tenant's, so any caller could run another vertical's prompts (and
+ * `analyze-entity` defaulted to one named vertical). The vertical is the
+ * tenant's, as PolicyGuard resolved it; the body's is ignored.
+ */
+describe('AI routes — the vertical is the tenant\'s, never the body\'s', () => {
+  const build = () => {
+    const ai = { execute: jest.fn(async (x: any) => x), analyzeEntity: jest.fn(async (...a: any[]) => a) };
+    return { ai, ctl: new AiController(ai as any) };
+  };
+  const req = (tenantVertical: string | undefined) =>
+    ({ user: { id: 'u', tenantId: 't1', roles: [PlatformRole.STAFF] }, tenantVertical }) as any;
+
+  it('POST /ai/execute: body vertical ignored, tenant vertical used', async () => {
+    const { ai, ctl } = build();
+    await ctl.execute(req('grc'), { category: 'x', vertical: 'immigration' } as any);
+    expect(ai.execute.mock.calls[0][0].vertical).toBe('grc');
+  });
+
+  it('POST /ai/analyze-entity/:id: body vertical ignored, no default vertical when the tenant has none', async () => {
+    const { ai, ctl } = build();
+    await ctl.analyzeEntity(req('grc'), { vertical: 'immigration', name: 'n' } as any);
+    expect(ai.analyzeEntity.mock.calls[0][2]).toBe('grc');
+    // The tenant's vertical is the only source; nothing named stands in for it.
+    expect(ai.analyzeEntity.mock.calls[0][1]).not.toHaveProperty('vertical');
+    await ctl.analyzeEntity(req(undefined), { vertical: 'immigration' } as any);
+    expect(ai.analyzeEntity.mock.calls[1][2]).toBeUndefined();
+  });
+});

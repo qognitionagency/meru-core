@@ -61,9 +61,10 @@ export class AiController {
       tenantId: req.user.tenantId,
       // The prompt library lives in the tenant's vertical pack, so the vertical
       // is what selects it. PolicyGuard has already resolved and attached it
-      // (policy.guard.ts:53); an explicit `vertical` in the body still wins so
-      // an operator can target another vertical's prompt deliberately.
-      vertical: aiRequest.vertical ?? (req.tenantVertical as VerticalType),
+      // (policy.guard.ts:53). A body `vertical` is accepted for compatibility
+      // and IGNORED (Anton, 2026-12-17): letting it win let any caller run
+      // another vertical's prompts against this tenant's data.
+      vertical: req.tenantVertical as VerticalType,
     });
   }
 
@@ -76,10 +77,14 @@ export class AiController {
     @Request() req: AuthenticatedRequest,
     @Body() entityData: AnalyzeEntityDto,
   ) {
+    // The tenant's vertical only (Anton, 2026-12-17): a body `vertical` is
+    // ignored and not passed on as prompt input, and core names no default
+    // vertical. A tenant with none resolves no prompt library and is told so.
+    const { vertical: _ignored, ...data } = entityData;
     return this.aiService.analyzeEntity(
       req.user.tenantId,
-      entityData,
-      entityData.vertical ?? VerticalType.IMMIGRATION,
+      data,
+      req.tenantVertical as VerticalType,
     );
   }
 

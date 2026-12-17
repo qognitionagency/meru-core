@@ -338,21 +338,21 @@ describe('CRM authorisation matrix', () => {
       outcome: READ_GATED,
     },
     {
-      // Gated on BOTH ends, which is why `client-own` is NOT_FOUND here while
-      // it is ALLOWED on every other `OWNED_ID` case: the caller owns the
-      // "from" record but `TARGET_ID` is `assignedTo: null`, so they cannot
-      // read it. Checking only "from" was a privilege escalation — owning one
-      // record let a client attach any id in the tenant and then read it back
-      // in full through `traverse()`. If this case ever goes green as ALLOWED
-      // again, that hole is back open.
-      name: 'relations.link (read-gated on BOTH ends)',
+      // WRITE-gated on BOTH ends (Anton, 2026-12-17; it was read-gated). A
+      // client owns "from" (readable, so 403) and is refused there, before
+      // `TARGET_ID` is even looked at, so nothing about the target is
+      // disclosed. The earlier escalation (owning one record let a client
+      // attach any id and read it back through `traverse()`) stays closed: a
+      // client can no longer create an edge at all. If `client-own` ever goes
+      // green as ALLOWED again, that hole is back open.
+      name: 'relations.link (write-gated on BOTH ends)',
       run: (h, actor) => h.relations.link(T, actor, 'immigration', 'blocks', OWNED_ID, TARGET_ID),
-      outcome: { ...READ_GATED, 'client-own': NOT_FOUND },
+      outcome: WRITE_GATED,
     },
     {
-      name: 'relations.unlink (read-gated on the "from" entity)',
+      name: 'relations.unlink (write-gated on both ends)',
       run: (h, actor) => h.relations.unlink(T, actor, 'blocks', OWNED_ID, TARGET_ID),
-      outcome: READ_GATED,
+      outcome: WRITE_GATED,
     },
     {
       name: 'relations.traverse (read-gated on the entity)',

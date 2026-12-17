@@ -102,7 +102,12 @@ export class EntityRelationService {
       this.entity(tenantId, toId),
     ]);
 
-    this.access.assert(from, actor, 'read');
+    // WRITE on both ends (Anton, 2026-12-17): an edge changes both records
+    // (it can block one from completing), so read access is not enough. An
+    // `own`-scope caller has write on nothing generically, so this is staff
+    // and above. `assert` answers 404 for a record the caller cannot read and
+    // 403 for one it can read but not change.
+    this.access.assert(from, actor, 'write');
     // **Both ends, not just the parent.** Checking only `from` was a privilege
     // escalation, not merely an incomplete check: an `own`-scope caller who
     // owns exactly one record could link it to *any* id in the tenant they
@@ -110,7 +115,7 @@ export class EntityRelationService {
     // below — `verticalAttributes` included, which on ImmiStack is where
     // passport and visa data lives. Ownership of a record you already hold
     // must never become a key to one you do not.
-    this.access.assert(to, actor, 'read');
+    this.access.assert(to, actor, 'write');
 
     if (from.type !== definition.fromType || to.type !== definition.toType) {
       throw new BadRequestException(
@@ -149,7 +154,12 @@ export class EntityRelationService {
     toId: string,
   ): Promise<void> {
     const from = await this.entity(tenantId, fromId);
-    this.access.assert(from, actor, 'read');
+    this.access.assert(from, actor, 'write');
+    // Write on the other end too, when it still exists; a dangling edge (its
+    // target since deleted) stays removable by whoever may change `from`.
+    // Tenant scope: `{ tenantId, id }`, tenant from the token.
+    const to = await this.entityRepo.findOne({ where: { tenantId, id: toId } });
+    if (to) this.access.assert(to, actor, 'write');
     await this.relationRepo.delete({ tenantId, relationKey, fromId, toId });
   }
 

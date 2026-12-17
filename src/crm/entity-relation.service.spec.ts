@@ -8,7 +8,7 @@ import {
   EntityType,
   UniversalEntity,
 } from './entities/universal-entity.entity';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { CrmAccessService } from './crm-access.service';
 import { PlatformRole } from '../iam/enums/platform-role.enum';
 
@@ -447,5 +447,68 @@ describe('EntityRelationService — cross-record read escalation (KNOWN BUG, unf
 
     const result = await service.traverse(TENANT, clientA, 'immigration', OWNED);
     expect(result.outgoing).toHaveLength(0); // currently 1, with the other client's full record
+  });
+});
+
+/**
+ * Anton, staging review 2026-12-17 (MEDIUM 8): adding or removing a relation
+ * changes both records (blockers, dependants), so it needs WRITE on both ends.
+ * `CrmAccessService` gives `own` scope (a client) read on its own records and
+ * write on none; staff and firm_admin have tenant-wide write.
+ */
+describe('EntityRelationService — link and unlink need write on both ends', () => {
+  const TENANT = '11111111-1111-1111-1111-111111111111';
+  const A = 'aaaaaaaa-2222-2222-2222-000000000001';
+  const B = 'bbbbbbbb-2222-2222-2222-000000000002';
+  const client = { id: 'client-a', email: 'a@client.test', roles: [PlatformRole.CLIENT] };
+  const staff = { id: 'staff-1', roles: [PlatformRole.STAFF] };
+  const defs: RelationshipDefinition[] = [
+    { key: 'blocks', label: 'Blocks', fromType: 'case', toType: 'case', cardinality: 'many_to_many' },
+  ];
+  const ent = (id: string) =>
+    ({ id, tenantId: TENANT, type: EntityType.CASE, status: EntityStatus.OPEN, assignedTo: null, subjectEmail: 'a@client.test' }) as unknown as UniversalEntity;
+
+  function build(entities: UniversalEntity[]) {
+    const rows: EntityRelation[] = [];
+    const relationRepo = {
+      findOne: jest.fn(async () => null),
+      find: jest.fn(async () => []),
+      count: jest.fn(async () => 0),
+      create: jest.fn((x: Partial<EntityRelation>) => ({ ...x }) as EntityRelation),
+      save: jest.fn(async (r: EntityRelation) => (rows.push(r), r)),
+      delete: jest.fn(async () => ({ affected: 1 })),
+    };
+    const entityRepo = {
+      findOne: jest.fn(async ({ where }: any) => entities.find((e) => e.id === where.id) ?? null),
+      find: jest.fn(async () => []),
+    };
+    const packs = { section: jest.fn(async () => defs) };
+    const service = new EntityRelationService(relationRepo as never, entityRepo as never, packs as never, new CrmAccessService());
+    return { service, relationRepo };
+  }
+
+  it('a client who can READ both records (its own subject) may not link them: 403, nothing saved', async () => {
+    const { service, relationRepo } = build([ent(A), ent(B)]);
+    await expect(service.link(TENANT, client, 'immigration', 'blocks', A, B)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(relationRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('a client may not unlink either: 403, nothing deleted', async () => {
+    const { service, relationRepo } = build([ent(A), ent(B)]);
+    await expect(service.unlink(TENANT, client, 'blocks', A, B)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(relationRepo.delete).not.toHaveBeenCalled();
+  });
+
+  it('staff link and unlink as before', async () => {
+    const { service, relationRepo } = build([ent(A), ent(B)]);
+    await expect(service.link(TENANT, staff, 'immigration', 'blocks', A, B)).resolves.toBeDefined();
+    await service.unlink(TENANT, staff, 'blocks', A, B);
+    expect(relationRepo.delete).toHaveBeenCalledWith({ tenantId: TENANT, relationKey: 'blocks', fromId: A, toId: B });
+  });
+
+  it('staff can still remove an edge whose other end no longer exists', async () => {
+    const { service, relationRepo } = build([ent(A)]);
+    await service.unlink(TENANT, staff, 'blocks', A, B);
+    expect(relationRepo.delete).toHaveBeenCalled();
   });
 });

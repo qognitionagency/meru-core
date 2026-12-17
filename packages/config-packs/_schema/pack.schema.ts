@@ -8,6 +8,9 @@ const SemVer = z
 
 const HttpUrl = z.string().url();
 
+/** A dot path into `verticalAttributes`, e.g. `matter.stage`. ADR 0030 D1. */
+const AttributePath = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
 const LocaleCode = z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/, 'must be BCP-47 like en or en-AU');
 
 // ── Form field definition ──────────────────────────────────────────────────
@@ -50,6 +53,29 @@ const WorkflowStepSchema = z.object({
    * `signOffRole` field back.
    */
   requiresSignOff: z.boolean().default(false),
+  /**
+   * ADR 0030 D1 — leaving this step is refused (409 `MER-RES-0006`) while an
+   * inbound charge on the record, or on its unattached client ledger, is
+   * pending or failed. Read by `PaymentGateService` on both stage-write
+   * paths. Opt-in policy: a step's `type: "payment"` does NOT arm it.
+   * Arming it requires the workflow to declare `stageAttribute` (the loader
+   * refuses the pack otherwise, `stageBindingProblems`).
+   */
+  paymentGate: z.boolean().default(false),
+  /**
+   * This step is at or after the point the record was submitted to the
+   * authority it is filed with (lodged, filed, returned). Read by core
+   * through the workflow's `stageAttribute` wherever a rule depends on
+   * "has this been submitted yet" — first, the VAC reconciliation-alert
+   * dismissal's audit severity (`VacService.dismissAlert`) — so core holds no
+   * list of any vertical's stage names (§5.5). Optional: a workflow that marks
+   * no step leaves "submitted?" unknown, and callers must treat it as unknown.
+   * ADR 0030 D1a: allowed only in a workflow for a type whose workflows
+   * declare `stageAttribute`, and one step id must be flagged the same way in
+   * every stage-binding workflow (the loader refuses the pack otherwise,
+   * `stageBindingProblems`).
+   */
+  atOrAfterSubmission: z.boolean().optional(),
   slaHours: z.number().positive().optional(),
   formFields: z.array(FormFieldSchema).optional(),
   transitions: z.array(z.object({
@@ -329,6 +355,22 @@ const ComplianceRulesSchema = z.object({
       key: z.string().min(1),
       label: z.string().min(1),
     })),
+  }).optional(),
+  /**
+   * ADR 0026 §4 (adopted from ADR 0008 §2 D4) — the PAN detector's
+   * enforcement mode. Defaults to `off`, which is a true no-op: the five call
+   * sites this gates (comments, thread messages, document analysis,
+   * card-authority `purpose`, revocation `reason`) do not even run the
+   * scanner when this is `off`, so a pack that omits it — every GRC pack
+   * today — is byte-identical to before this key existed. `compliance` is
+   * already persisted wholesale by the loader's key list
+   * (`config-pack-loader.service.ts:439`), so this is a two-part commit (this
+   * schema change + `npm run packs:schema`), not the three-part rule
+   * workspace CLAUDE.md §6 warns about for a genuinely new top-level array.
+   */
+  cardDataGuard: z.object({
+    mode: z.enum(['off', 'warn', 'block']).default('off'),
+    redactExtraction: z.boolean().default(false),
   }).optional(),
 });
 
@@ -822,6 +864,19 @@ export const ConfigPackSchema = z.object({
     id: z.string(),
     name: z.string(),
     entityType: z.string(),
+    /**
+     * ADR 0030 D1 — dot path into `verticalAttributes` where records of
+     * `entityType` carry their current step id (`matter.stage` on the AU
+     * visa matter). Core never names the path itself (§5.5). Every workflow
+     * for one entity type must agree, or the loader refuses the pack.
+     */
+    stageAttribute: z.string().regex(AttributePath).optional(),
+    /**
+     * ADR 0030 D1 — dot path into `verticalAttributes` holding the record's
+     * client reference (a CRM person id or a user id). Optional; absent means
+     * the payment gate counts only charges attached to the record itself.
+     */
+    clientAttribute: z.string().regex(AttributePath).optional(),
     steps: z.array(WorkflowStepSchema),
   })).optional(),
   screening: ScreeningConfigSchema.optional(),

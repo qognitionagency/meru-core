@@ -193,6 +193,109 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
   }
 
   /**
+   * ADR 0030 D1 and D1a — every stage-binding declaration core could not
+   * read unambiguously. (Was `paymentGateBindingProblems`; renamed per D1a
+   * because it now guards `atOrAfterSubmission` as well.)
+   *
+   * The payment gate and VAC both need to know where a record keeps its
+   * stage (`workflows[].stageAttribute`, a dot path into
+   * `verticalAttributes`). So a pack is refused when
+   *  1. a workflow for entity type T has a `paymentGate: true` step but no
+   *     workflow for T declares `stageAttribute`;
+   *  2. two workflows for T declare different `stageAttribute` or
+   *     `clientAttribute` values;
+   *  3. (D1a) a workflow for T has an `atOrAfterSubmission: true` step but no
+   *     workflow for T declares `stageAttribute`; or
+   *  4. (D1a) one step id appears in two stage-binding workflows for T,
+   *     flagged `atOrAfterSubmission` in one and not in the other — the
+   *     binding could not say whether that stage is after submission.
+   * Empty when the pack declares no binding — every GRC pack.
+   *
+   * Reads the keys defensively: until `WorkflowStepSchema` and the workflow
+   * element declare them (ADR 0030 D1 schema change), Zod strips them before
+   * this runs and there is nothing to check.
+   */
+  static stageBindingProblems(pack: ConfigPackDefinition): string[] {
+    const workflows = ((pack as { workflows?: unknown[] }).workflows ??
+      []) as Array<{
+      id?: string;
+      entityType?: string;
+      stageAttribute?: string;
+      clientAttribute?: string;
+      steps?: Array<{
+        id?: string;
+        paymentGate?: boolean;
+        atOrAfterSubmission?: boolean;
+      }>;
+    }>;
+    const byType = new Map<string, typeof workflows>();
+    for (const wf of workflows) {
+      const t = wf.entityType ?? '';
+      byType.set(t, [...(byType.get(t) ?? []), wf]);
+    }
+
+    const problems: string[] = [];
+    for (const [type, wfs] of byType) {
+      const stage = new Set(
+        wfs.map((w) => w.stageAttribute).filter((v) => v !== undefined),
+      );
+      const client = new Set(
+        wfs.map((w) => w.clientAttribute).filter((v) => v !== undefined),
+      );
+      if (stage.size > 1) {
+        problems.push(
+          `workflows for '${type}' disagree on stageAttribute: ${[...stage].join(', ')}`,
+        );
+      }
+      if (client.size > 1) {
+        problems.push(
+          `workflows for '${type}' disagree on clientAttribute: ${[...client].join(', ')}`,
+        );
+      }
+      if (stage.size === 0) {
+        for (const wf of wfs) {
+          for (const step of wf.steps ?? []) {
+            if (step.paymentGate === true) {
+              problems.push(
+                `workflows[${wf.id}].steps[${step.id}] is paymentGate but no ` +
+                  `workflow for '${type}' declares stageAttribute`,
+              );
+            }
+            if (step.atOrAfterSubmission === true) {
+              problems.push(
+                `workflows[${wf.id}].steps[${step.id}] is atOrAfterSubmission but no ` +
+                  `workflow for '${type}' declares stageAttribute`,
+              );
+            }
+          }
+        }
+      } else {
+        // D1a rule 4: across the stage-binding workflows for T, one step id
+        // must be flagged the same way everywhere it appears.
+        const flagOf = new Map<string, Set<boolean>>();
+        for (const wf of wfs) {
+          if (wf.stageAttribute === undefined) continue;
+          for (const step of wf.steps ?? []) {
+            if (typeof step.id !== 'string') continue;
+            const seen = flagOf.get(step.id) ?? new Set<boolean>();
+            seen.add(step.atOrAfterSubmission === true);
+            flagOf.set(step.id, seen);
+          }
+        }
+        for (const [stepId, seen] of flagOf) {
+          if (seen.size > 1) {
+            problems.push(
+              `workflows for '${type}' disagree on whether step '${stepId}' is ` +
+                `atOrAfterSubmission`,
+            );
+          }
+        }
+      }
+    }
+    return problems;
+  }
+
+  /**
    * Every `importMappings[]` entry whose `targetEntityType` is a subject type
    * (`person`, `organization`) or `lead`, but whose `fields[]` map nothing to
    * `firstName`, `lastName` or `email`. ADR 0011 §2.3.
@@ -344,6 +447,17 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         );
         if (dangling.length) {
           report.errors.push(`${file}: ${dangling.join('; ')}`);
+          continue;
+        }
+
+        // ADR 0030 D1 — a payment gate the gate could not read (no
+        // stageAttribute, or workflows for one type disagreeing) is refused
+        // here rather than failing silently at runtime.
+        const gateProblems = ConfigPackLoaderService.stageBindingProblems(
+          result.data,
+        );
+        if (gateProblems.length) {
+          report.errors.push(`${file}: ${gateProblems.join('; ')}`);
           continue;
         }
 

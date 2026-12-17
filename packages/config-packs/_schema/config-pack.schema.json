@@ -356,6 +356,14 @@
           "entityType": {
             "type": "string"
           },
+          "stageAttribute": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+          },
+          "clientAttribute": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+          },
           "steps": {
             "type": "array",
             "items": {
@@ -387,6 +395,13 @@
                 },
                 "requiresSignOff": {
                   "default": false,
+                  "type": "boolean"
+                },
+                "paymentGate": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "atOrAfterSubmission": {
                   "type": "boolean"
                 },
                 "slaHours": {
@@ -676,6 +691,24 @@
           "required": [
             "rejectionReasons"
           ]
+        },
+        "cardDataGuard": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "default": "off",
+              "type": "string",
+              "enum": [
+                "off",
+                "warn",
+                "block"
+              ]
+            },
+            "redactExtraction": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
         }
       }
     },

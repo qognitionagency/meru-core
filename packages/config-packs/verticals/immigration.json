@@ -2,7 +2,7 @@
   "code": "immigration",
   "name": "Immigration Practice Management",
   "description": "Shared immigration vocabulary — every country overlay inherits this.",
-  "version": "2.10.0",
+  "version": "2.13.0",
   "vertical": "immigration",
   "locales": [
     "en"
@@ -787,6 +787,10 @@
         { "key": "not_certified", "label": "Copy is not certified where certification is required" },
         { "key": "other", "label": "Other — see note" }
       ]
+    },
+    "cardDataGuard": {
+      "mode": "block",
+      "redactExtraction": true
     }
   },
   "kpis": [
@@ -1475,13 +1479,12 @@
           {
             "in": [
               {
-                "var": "stage"
+                "var": "matter.stage"
               },
               [
-                "submitted",
-                "additional_info",
-                "granted",
-                "refused"
+                "lodged",
+                "decision",
+                "art_review"
               ]
             ]
           },
@@ -2617,16 +2620,47 @@
           "lockedWhen": {
             "in": [
               {
-                "var": "stage"
+                "var": "matter.stage"
               },
               [
-                "submitted",
-                "additional_info",
-                "granted",
-                "refused"
+                "lodged",
+                "decision",
+                "art_review",
+                "closed"
               ]
             ]
           }
+        },
+        {
+          "key": "vacStatus",
+          "label": "Government charge status",
+          "type": "readonly",
+          "default": "unpaid",
+          "lockedWhen": true
+        },
+        {
+          "key": "vacVerification",
+          "label": "Government charge verification",
+          "type": "readonly",
+          "lockedWhen": true
+        },
+        {
+          "key": "vacEvidenceSubmission",
+          "label": "Client-reported government charge evidence",
+          "type": "readonly",
+          "lockedWhen": true
+        },
+        {
+          "key": "vacCardAuthority",
+          "label": "Card payment authority (reference only)",
+          "type": "readonly",
+          "lockedWhen": true
+        },
+        {
+          "key": "vacAlertDismissals",
+          "label": "Government charge alert dismissals",
+          "type": "readonly",
+          "lockedWhen": true
         },
         {
           "key": "stage",
@@ -3160,6 +3194,75 @@
           "text": "{{tenant.name}}"
         }
       ]
+    },
+    {
+      "key": "vac_card_authority",
+      "label": "Card payment authority — government charge",
+      "fileName": "card-authority-{{client.lastName}}-{{today}}",
+      "pageSize": "A4",
+      "header": "{{tenant.name}} — Card payment authority",
+      "footer": "{{tenant.name}}   ·   Prepared {{today}}",
+      "requires": [
+        "client.fullName"
+      ],
+      "blocks": [
+        {
+          "type": "heading",
+          "text": "Authority to pay the government charge by card",
+          "level": 1
+        },
+        {
+          "type": "paragraph",
+          "text": "{{client.fullName}} authorises {{tenant.name}} to enter payment card details, supplied directly by {{client.fullName}}, into the Department's payment system on {{client.fullName}}'s behalf, for the sole purpose of paying the government charge (Visa Application Charge or equivalent) on the matter identified below."
+        },
+        {
+          "type": "keyValue",
+          "rows": [
+            {
+              "label": "Client",
+              "value": "{{client.fullName}}"
+            },
+            {
+              "label": "Matter reference",
+              "value": "{{client.id}}"
+            },
+            {
+              "label": "Visa subclass",
+              "value": "{{client.attributes.matter.subclass}}"
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "text": "What this authority covers",
+          "level": 2
+        },
+        {
+          "type": "list",
+          "items": [
+            "The card number, expiry date and security code are provided by {{client.fullName}} directly to the government payment system, or read aloud by {{client.fullName}} for immediate entry — never written down, photographed, messaged or stored by {{tenant.name}} in any form.",
+            "{{tenant.name}} records only the card's brand and last four digits, a nominated maximum amount, and the purpose of the charge, as a reference — never the full card number, the expiry date or the security code.",
+            "This authority is limited to the government charge named above. It does not authorise any other payment, and {{tenant.name}} will not use it for professional fees or disbursements.",
+            "This authority expires on the earlier of the date the matter is lodged or 30 days from when it is captured, and may be revoked by {{client.fullName}} or by {{tenant.name}} at any time before then."
+          ]
+        },
+        {
+          "type": "heading",
+          "text": "Acceptance",
+          "level": 2
+        },
+        {
+          "type": "paragraph",
+          "text": "By signing below you confirm you have read and understood this authority, including that {{tenant.name}} will never ask for, write down or store your full card number, expiry date or security code."
+        },
+        {
+          "type": "signature",
+          "signatories": [
+            "{{client.fullName}} (client)",
+            "For and on behalf of {{tenant.name}}"
+          ]
+        }
+      ]
     }
   ],
   "rules": [
@@ -3202,13 +3305,12 @@
           {
             "in": [
               {
-                "var": "stage"
+                "var": "matter.stage"
               },
               [
-                "submitted",
-                "additional_info",
-                "granted",
-                "refused"
+                "lodged",
+                "decision",
+                "art_review"
               ]
             ]
           },
@@ -3222,7 +3324,7 @@
           }
         ]
       },
-      "message": "This case is at stage {{stage}} but the government charge is recorded as {{vacStatus}}, not verified. Confirm the ImmiAccount receipt or the TRN before relying on this application being validly made.",
+      "message": "This case is at stage {{matter.stage}} but the government charge is recorded as {{vacStatus}}, not verified. Confirm the ImmiAccount receipt or the TRN before relying on this application being validly made.",
       "severity": "error"
     }
   ]

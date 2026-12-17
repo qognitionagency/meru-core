@@ -2,7 +2,7 @@
   "code": "au-immigration",
   "name": "Australian Immigration",
   "description": "Australian Immigration — country overlay on the immigration vertical.",
-  "version": "2.8.3",
+  "version": "2.11.0",
   "vertical": "immigration",
   "country": "AU",
   "extends": "immigration",
@@ -30,6 +30,8 @@
       "id": "wf_visa_matter",
       "name": "Visa matter — full lifecycle",
       "entityType": "case",
+      "stageAttribute": "matter.stage",
+      "clientAttribute": "matter.clientId",
       "steps": [
         {
           "id": "intake",
@@ -67,6 +69,7 @@
           "name": "Signup payment",
           "description": "The workflow engine blocks progress while this is in arrears.",
           "type": "payment",
+          "paymentGate": true,
           "assignedRole": "case_coordinator",
           "slaHours": 72,
           "transitions": [
@@ -159,6 +162,7 @@
           "id": "apf",
           "name": "Additional applicant / APF charges",
           "type": "payment",
+          "paymentGate": true,
           "assignedRole": "case_coordinator",
           "slaHours": 72,
           "transitions": [
@@ -173,6 +177,7 @@
           "name": "Department charge paid",
           "description": "Recorded as an outbound payment — the firm pays the Department, which is not revenue.",
           "type": "payment",
+          "paymentGate": true,
           "assignedRole": "case_coordinator",
           "slaHours": 72,
           "transitions": [
@@ -187,6 +192,7 @@
           "name": "Lodged with the Department",
           "description": "Every adapter is sandbox; a lodgement confirmation is generated from the pack template.",
           "type": "api_call",
+          "atOrAfterSubmission": true,
           "assignedRole": "migration_agent",
           "slaHours": 24,
           "transitions": [
@@ -200,6 +206,7 @@
           "id": "decision",
           "name": "Decision received",
           "type": "decision",
+          "atOrAfterSubmission": true,
           "assignedRole": "migration_agent",
           "slaHours": 24,
           "transitions": [
@@ -222,6 +229,7 @@
           "name": "ART review",
           "description": "Administrative Review Tribunal. Branches off a refusal.",
           "type": "review",
+          "atOrAfterSubmission": true,
           "assignedRole": "migration_agent",
           "slaHours": 720,
           "transitions": [
@@ -235,6 +243,7 @@
           "id": "closed",
           "name": "Matter closed",
           "type": "review",
+          "atOrAfterSubmission": true,
           "assignedRole": "migration_agent",
           "slaHours": 24
         }

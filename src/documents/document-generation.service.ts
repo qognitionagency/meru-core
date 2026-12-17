@@ -346,12 +346,16 @@ export class DocumentGenerationService {
         name: tenant?.name ?? '',
         slug: tenant?.slug ?? '',
       },
-      // `id`, `type`, `status` and `attributes` stay the RECORD's: the
-      // shipped templates print `client.id` as the matter reference and read
-      // `client.attributes.matter.*`. Only the identity is the client's.
+      // `id`, `recordNumber`, `type`, `status` and `attributes` stay the
+      // RECORD's: the shipped templates print `client.recordNumber` as the
+      // matter reference and read `client.attributes.*`. Only the identity is
+      // the client's.
       client: entity && subject
         ? {
             id: entity.id,
+            // The record's own number (ADR 0010: CL-/CS-000001), what a
+            // document should print as a reference; `id` is a database key.
+            recordNumber: entity.recordNumber ?? '',
             firstName: subject.firstName ?? '',
             lastName: subject.lastName ?? '',
             fullName: [subject.firstName, subject.lastName].filter(Boolean).join(' '),

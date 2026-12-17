@@ -3,6 +3,8 @@ import { DocumentGenerationService, type DocumentTemplate } from './document-gen
 import { PaymentGateService } from '../billing/payment-gate.service';
 import { charge, fakePaymentRepo } from '../billing/payment-gate-fakes.forspec';
 import type { Actor } from '../common/access';
+import { substitute } from './document-generation.service';
+import { ConfigPackLoaderService } from '../tenant/services/config-pack-loader.service';
 
 /**
  * Simulation finding 4: `POST /documents/generate/cost_agreement` (and
@@ -179,4 +181,55 @@ describe('DocumentGenerationService: the client of a matter comes from the pack 
     const { context } = await (service as any).buildContext(T, STAFF, 'ob-1', 'grc');
     expect(context.client).toMatchObject({ id: 'ob-1', fullName: 'Quarterly return' });
   });
+
+  // Dev browser run (2026-12-17): on the cost agreement "Matter reference"
+  // printed the record's raw id and "Visa subclass" was blank. The record's
+  // number (ADR 0010, generic) is now in the context, and the shipped
+  // templates read it and the subclass at the key the pack's own `case`
+  // entity type declares (`visaSubclass`), which is what records carry.
+  it('the context carries the record number (generic; core names no vertical field)', async () => {
+    const { service } = build({ ...matter(PERSON), recordNumber: 'CS-000007' });
+    const { context } = await (service as any).buildContext(T, STAFF, 'matter-1', 'immigration');
+    expect(context.client.recordNumber).toBe('CS-000007');
+  });
+
+  it.each(['au-immigration', 'immigration'])(
+    'the shipped %s templates print the case number and the subclass the record carries',
+    async (code) => {
+      const rows = new Map<string, any>();
+      await new ConfigPackLoaderService({
+        findOne: async ({ where }: any) => rows.get(where.code) ?? null,
+        create: (x: any) => x,
+        save: async (x: any) => (rows.set(x.code, x), x),
+      } as any).reload();
+      const templates: any[] = rows.get(code).schema.documentTemplates;
+
+      // What the ImmiStack new-matter dialog writes (matters.service.ts createMatter).
+      const record = {
+        ...matter(PERSON),
+        recordNumber: 'CS-000007',
+        verticalAttributes: { visaSubclass: '482', matter: { stage: 'apf', clientId: PERSON, visaSubclass: '482' } },
+      };
+      const { service } = build(record);
+      const { context } = await (service as any).buildContext(T, STAFF, 'matter-1', 'immigration');
+
+      const cost = templates.find((t) => t.key === 'cost_agreement');
+      const rowsOut = Object.fromEntries(
+        cost.blocks
+          .filter((b: any) => b.type === 'keyValue')
+          .flatMap((b: any) => b.rows)
+          .map((r: any) => [r.label, substitute(r.value, context)]),
+      );
+      expect(rowsOut['Matter reference']).toBe('CS-000007');
+      expect(rowsOut['Visa subclass']).toBe('482');
+      expect(cost.requires).toEqual(
+        expect.arrayContaining(['client.recordNumber', 'client.attributes.visaSubclass']),
+      );
+      // No shipped template prints a raw record id or reads a subclass key
+      // nothing writes.
+      const all = JSON.stringify(templates);
+      expect(all).not.toMatch(/\{\{\s*client\.id\s*\}\}/);
+      expect(all).not.toMatch(/client\.attributes\.matter\.subclass/);
+    },
+  );
 });

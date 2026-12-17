@@ -78,6 +78,7 @@ is merged and none has an Owen gate.
 | 0034 | *Reserved.* Partner and firm overrides of pack settings, within what the pack allows | Unwritten | **The roadmap (Phase 5) calls this "ADR 0030"**; that number was taken on disk first. Must adopt or explicitly supersede 0028 D12's override mechanism |
 | [0035](0035-firm-setup-wizard-contract.md) | Firm setup wizard contract: nine steps, each saved by its own route, status derived from data, resume from the server; firm profile, banking details (encrypted, versioned, change-notified), HubSpot/CSV import through the pack's `importMappings[]` with an audited, stored plan | Proposed — 2026-12-17, untracked, not merged | Plan items 2.11–2.15. Depends on 0028 Release A and D12 (A2). Requires Owen; **Anton mandatory** (banking, import write path) |
 | [0036](0036-record-stage-and-field-contract.md) | Record stage and field contract: one stage location (the pack's `stageAttribute`); a move may not pass a payment-gated step the gate would refuse; a gated step with no charge raised (operator decision: refuse until raised or waived, or raise automatically); client facts flat at the pack's declared keys, `required` reported not enforced; submission date as server stamp plus staff-entered date; platform-admin cross-firm billing and queue read under `runAsGod`, and staff versus client counts | **D2, D3 (option A) and D3a accepted by the operator 2026-12-17**; D1, D4–D6 Proposed (Owen, Anton). Untracked, not merged | Amends 0030 D1a (step order), takes up four items 0030 §5 deferred. One migration (`M-0036a`, copy-only backfill with `down`). Requires Owen; Anton for D3 and D6 |
+| [0037](0037-country-pack-pin-at-provisioning.md) | Country pack chosen at provisioning and pinned in the same transaction; the pin is the one source of truth for a firm's country (`country:XX` becomes derived); operator-only "no country pack" state; audited per-firm backfill with a preview; a firm with no pin and no decision has record writes refused (`MER-TENANT-0016`, proposed); `pinnedVersion` recorded as a label, not a lock | **D1, D3 and the D2 rollout (dev demo → AU; production preview first) accepted by the operator 2026-12-17**; no-overlay exception, partner countries and `pinnedVersion` still Proposed. Not merged | Root cause of the dev finding that the payment gate never ran (no pin, base pack served). One migration (unique pin index). Requires Owen; Anton recommended |
 
 > **Numbering note, 2026-09-17, updated.** Two ADR-writing passes ran concurrently in this
 > session: one on templates/payments/appointments/case-conversion
@@ -91,8 +92,8 @@ is merged and none has an Owen gate.
 > **`0023` is claimed** by `0023-neon-better-auth-federation-rollout-and-control-centre.md`.
 > **`0024` is written** (2026-11-17) as `0024-platform-groundwork-apps-snap-on.md`, taking up the
 > reservation 0023 D9 made: it decides the verticals registry and defers the `app_builder` role and
-> the partner tier with explicit triggers. **As of 2026-12-17 the next free number is `0037`** (`0031`–`0034`
-> are reserved, see the number map below; `0035` and `0036` are written). Check this directory immediately before taking
+> the partner tier with explicit triggers. **As of 2026-12-17 the next free number is `0038`** (`0031`–`0034`
+> are reserved, see the number map below; `0035`–`0037` are written). Check this directory immediately before taking
 > any number, the same discipline that produced this note in the first place.
 >
 > *The 2026-11-17 "index gap" note (0014–0017 had no row) is closed: rows added 2026-12-17.*
@@ -115,6 +116,7 @@ that ADR gave it; only a citation that collides with the disk moves.** Exactly o
 | 0034 | Partner and firm overrides of pack settings, within what the pack allows | no, reserved | — | roadmap Phase 5 calls it 0030 |
 | 0035 | Firm setup wizard contract | yes (2026-12-17) | plan 2.11–2.15 (unnumbered there) | — |
 | 0036 | Record stage and field contract; platform cross-firm metrics read | yes (2026-12-17) | — | — |
+| 0037 | Country pack pin at provisioning | yes (2026-12-17) | — | — |
 
 Whoever next edits the roadmap should change its line 139 from "ADR 0030" to "ADR 0034", then delete the
 "Reads differently" entry on the 0030 row.

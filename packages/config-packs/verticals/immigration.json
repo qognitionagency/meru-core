@@ -2,7 +2,7 @@
   "code": "immigration",
   "name": "Immigration Practice Management",
   "description": "Shared immigration vocabulary — every country overlay inherits this.",
-  "version": "2.15.0",
+  "version": "2.16.0",
   "vertical": "immigration",
   "locales": [
     "en"
@@ -2195,8 +2195,13 @@
           "type": "text"
         },
         {
+          "key": "intakeReferredBy",
+          "label": "Referred by",
+          "type": "text"
+        },
+        {
           "key": "intakePartner",
-          "label": "Referring partner",
+          "label": "Referred by (earlier records)",
           "type": "text"
         },
         {

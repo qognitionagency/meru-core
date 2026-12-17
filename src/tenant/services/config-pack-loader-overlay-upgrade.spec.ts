@@ -102,3 +102,39 @@ describe('ConfigPackLoaderService — the corrected document templates reach eve
     );
   });
 });
+
+/**
+ * Release C (ADR 0028 D8): new leads store `intakeReferredBy`, which no pack
+ * declared, so a referral would be stored and never shown. The base pack
+ * declares it, keeps `intakePartner` so earlier records still render, and
+ * every immigration overlay is bumped so a reload carries it to all five rows.
+ * Seeded at the versions committed before this change.
+ */
+describe('ConfigPackLoaderService — the lead declares intakeReferredBy in every immigration pack', () => {
+  const BEFORE: Record<string, string> = {
+    immigration: '2.15.0',
+    'au-immigration': '2.13.0',
+    'ca-immigration': '2.9.0',
+    'uk-immigration': '2.9.0',
+    'nz-immigration': '2.9.0',
+  };
+
+  it.each(Object.keys(BEFORE))('%s is upgraded; its lead has "Referred by" and keeps the earlier field', async (code) => {
+    const rows = new Map<string, Record<string, any>>(
+      Object.entries(BEFORE).map(([c, version]) => [c, { code: c, version, schema: {} }]),
+    );
+    const repo = {
+      findOne: async ({ where }: any) => (rows.has(where.code) ? { ...rows.get(where.code)! } : null),
+      create: (x: any) => ({ ...x }),
+      save: async (x: any) => (rows.set(x.code, { ...x }), x),
+    };
+    const report = await new ConfigPackLoaderService(repo as any).reload();
+    expect(report.errors).toEqual([]);
+    expect(report.packs.find((p) => p.code === code)).toMatchObject({ outcome: 'upgraded', verified: true });
+    const lead = rows.get(code)!.schema.entityTypes.find((t: any) => t.type === 'lead');
+    const fields = Object.fromEntries(lead.fields.map((f: any) => [f.key, f.label]));
+    expect(fields.intakeReferredBy).toBe('Referred by');
+    expect(fields.intakePartner).toBe('Referred by (earlier records)');
+    expect(fields.intakeReferrer).toBe('Referrer');
+  });
+});

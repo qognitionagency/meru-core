@@ -506,6 +506,40 @@ describe('PaymentGateService (ADR 0030)', () => {
       expect(entry.context.blocking[0]).toMatchObject({ amountMinor: 33000, currency: 'AUD', status: 'pending' });
     });
 
+    // Dev browser run 2026-12-17: the audit screen labelled this row
+    // "Approve universal_entity". Each of the three rows now names itself in
+    // `context.event`, with the waived stage and the record id flat on the
+    // context so a screen can label it without reading `path` or `entityId`.
+    // No name ends in `.requested`, so the strict-change reconciler (which
+    // scans `%.requested`) is not drawn in.
+    it('names each waiver row: payment_gate.waiver_requested, payment_gate.waived, payment_gate.waiver_not_applied', async () => {
+      const ok = blocked();
+      const h1 = await ok.gate.assertMayMove(
+        check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
+      );
+      await h1!.applied();
+      const [req, waived] = ok.audit.logEvent.mock.calls.map((c: any[]) => c[0]);
+      for (const row of [req, waived]) {
+        expect(row.context).toMatchObject({ stage: 'signup_payment', recordId: MATTER, reason });
+      }
+      expect(req.context.event).toBe('payment_gate.waiver_requested');
+      expect(waived.context.event).toBe('payment_gate.waived');
+      expect(waived.description).toBe(
+        `Payment gate waived by a firm admin at stage 'signup_payment' (charges_outstanding): ${reason}`,
+      );
+
+      const bad = blocked();
+      const h2 = await bad.gate.assertMayMove(
+        check({ actor: { id: 'fa-1', roles: ['firm_admin'] }, override: { reason } }),
+      );
+      await h2!.notApplied(new Error('save failed'));
+      expect(bad.audit.logEvent.mock.calls.map((c: any[]) => c[0].context.event)).toEqual([
+        'payment_gate.waiver_requested',
+        'payment_gate.waiver_not_applied',
+      ]);
+      for (const c of bad.audit.logEvent.mock.calls) expect((c[0] as any).context.event).not.toMatch(/\.requested$/);
+    });
+
     it('writes a not_applied row, and never the CRITICAL row, when the change fails', async () => {
       const { gate, audit } = blocked();
       const handle = await gate.assertMayMove(

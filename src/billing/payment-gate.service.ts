@@ -47,7 +47,10 @@
  *   Success is the route's normal 200 body. The override is never stored on
  *   the record. Audit: a `payment_gate_override_requested` row before the
  *   change, then `payment_gate_override` (CRITICAL, action `approve`) once it
- *   landed, or `payment_gate_override_not_applied` if it did not.
+ *   landed, or `payment_gate_override_not_applied` if it did not. Each row
+ *   also carries `context.event` (`payment_gate.waiver_requested`,
+ *   `payment_gate.waived`, `payment_gate.waiver_not_applied`) and flat
+ *   `context.stage`, `context.recordId` and `context.reason`.
  */
 import {
   ConflictException,
@@ -543,6 +546,10 @@ export class PaymentGateService {
     };
     const facts = {
       changeId,
+      // Flat, for the audit screen's label (dev browser run, 2026-12-17):
+      // the stage whose gate was waived and the record it was waived on.
+      stage: check.fromStage,
+      recordId: check.record?.id ?? null,
       path: check.path,
       fromStage: check.fromStage,
       toStage: check.toStage,
@@ -581,7 +588,11 @@ export class PaymentGateService {
         description:
           `Payment gate override requested leaving '${check.fromStage}' ` +
           `(${result.reason}): ${override.reason}`,
-        context: { kind: 'payment_gate_override_requested', ...facts },
+        context: {
+          event: 'payment_gate.waiver_requested',
+          kind: 'payment_gate_override_requested',
+          ...facts,
+        },
       });
     } catch (err) {
       this.logger.error(
@@ -614,9 +625,9 @@ export class PaymentGateService {
             action: AuditAction.APPROVE,
             severity: AuditSeverity.CRITICAL,
             description:
-              `Payment gate overridden leaving '${check.fromStage}' ` +
+              `Payment gate waived by a firm admin at stage '${check.fromStage}' ` +
               `(${result.reason}): ${override.reason}`,
-            context: { kind: 'payment_gate_override', ...facts },
+            context: { event: 'payment_gate.waived', kind: 'payment_gate_override', ...facts },
           }),
         ),
       notApplied: (err: unknown) =>
@@ -628,7 +639,11 @@ export class PaymentGateService {
             description:
               `Payment gate override leaving '${check.fromStage}' not applied: ` +
               (err instanceof Error ? err.message : String(err)),
-            context: { kind: 'payment_gate_override_not_applied', ...facts },
+            context: {
+              event: 'payment_gate.waiver_not_applied',
+              kind: 'payment_gate_override_not_applied',
+              ...facts,
+            },
           }),
         ),
     };

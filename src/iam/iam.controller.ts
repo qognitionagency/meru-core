@@ -296,7 +296,7 @@ export class IamController {
   @ApiResponse({ status: 200, description: 'Secret and QR code returned' })
   @ApiResponse({ status: 400, description: 'MFA is already enabled' })
   async setupMfa(@Request() req) {
-    return this.iamService.setupMfa(req.user.id);
+    return this.iamService.setupMfa(req.user.tenantId, req.user.id);
   }
 
   @Post('mfa/setup/verify')
@@ -308,7 +308,11 @@ export class IamController {
   @ApiResponse({ status: 200, description: 'MFA enabled' })
   @ApiResponse({ status: 400, description: 'Invalid verification code' })
   async verifyMfaSetup(@Request() req, @Body() dto: VerifyMfaSetupDto) {
-    return this.iamService.verifyMfaSetup(req.user.id, dto.token);
+    return this.iamService.verifyMfaSetup(
+      req.user.tenantId,
+      req.user.id,
+      dto.token,
+    );
   }
 
   @Post('mfa/disable')

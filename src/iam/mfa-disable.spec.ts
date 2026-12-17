@@ -143,7 +143,7 @@ describe('IamService — MFA disable and enable', () => {
         mfaEnabled: false,
       });
       await expect(
-        service.verifyMfaSetup('u1', authenticator.generate(SECRET)),
+        service.verifyMfaSetup(T, 'u1', authenticator.generate(SECRET)),
       ).resolves.toEqual({ success: true });
       expect(auditEvents.map((e) => e.context?.event)).toEqual([
         'mfa.enable.requested',
@@ -169,14 +169,14 @@ describe('IamService — MFA disable and enable', () => {
       const { service, auditEvents, userRepo } = build(enrolled());
 
       const err = await service
-        .verifyMfaSetup('u1', authenticator.generate(SECRET))
+        .verifyMfaSetup(T, 'u1', authenticator.generate(SECRET))
         .catch((e) => e);
 
       expect(err).toBeInstanceOf(BadRequestException);
       expect((err as Error).message).toBe('MFA is already enabled');
       expect(check).not.toHaveBeenCalled();
       expect(auditEvents).toHaveLength(0);
-      expect(userRepo.save).not.toHaveBeenCalled();
+      expect(userRepo.update).not.toHaveBeenCalled();
       check.mockRestore();
     });
   });

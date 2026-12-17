@@ -7,6 +7,8 @@ import {
   BadRequestException,
   ForbiddenException,
   ServiceUnavailableException,
+  HttpException,
+  HttpStatus,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 // IsNull() is mandatory for "column IS NULL" in find options. A bare
@@ -16,7 +18,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 // with `as any`, which hid the type error that would have caught it), so
 // `revokedAt` was never actually tested: revoked sessions still refreshed and
 // revoked API keys still authenticated. Verified against the generated SQL.
-import { IsNull, Repository } from 'typeorm';
+import { EntityManager, IsNull, MoreThan, Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import { User, AuthProvider, UserStatus } from './entities/user.entity';
 import { Tenant } from './entities/tenant.entity';
@@ -24,7 +26,7 @@ import { Role } from './entities/role.entity';
 import { Session } from './entities/session.entity';
 import { ApiKey } from './entities/api-key.entity';
 import { AuthToken, AuthTokenType } from './entities/auth-token.entity';
-import { UserPayload, DirectoryUser } from '../common/types';
+import { UserPayload, DirectoryUser, MeruErrorCode } from '../common/types';
 import { TenantContext } from '../core/tenancy/tenant-context';
 import {
   PlatformRole,
@@ -32,7 +34,7 @@ import {
   canGrantRole,
 } from './enums/platform-role.enum';
 import type { Actor } from '../common/access';
-import { MailService, inviteUrlFor } from '../core/mail/mail.service';
+import { MailService, inviteUrlFor, maskEmail } from '../core/mail/mail.service';
 import { resolveMailBrand } from '../core/mail/mail-brand';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditSeverity } from '../audit/entities/audit-log.entity';
@@ -100,6 +102,12 @@ interface AuditedStep {
    * change.
    */
   target?: { field: string; from: unknown; to: unknown };
+  /**
+   * For a change that is not one field moving (an invite creates a user):
+   * the request and not_applied rows carry this as `context.requested`, and
+   * the applied row carries it as `afterState`. Ignored when `target` is set.
+   */
+  creates?: Record<string, unknown>;
   /** Written strictly BEFORE the change. Worded as a request, never a fact. */
   requested: { event: string; description: string };
   /** Written after the change succeeded. The only row that states a fact. */
@@ -107,6 +115,27 @@ interface AuditedStep {
   /** Written if the change failed after its request row was written. */
   notApplied: { event: string; description: string };
 }
+
+/** `context.requested` for a request or not_applied row: the target, never a change. */
+function requestedOf(step: AuditedStep): { requested?: unknown } {
+  if (step.target) return { requested: step.target };
+  if (step.creates) return { requested: step.creates };
+  return {};
+}
+
+/**
+ * ADR 0023 D14.C3 — invites (and resends) one actor may issue in one tenant
+ * per rolling hour. `[UNVERIFIED: value — Anton to set; 20 is the ADR's
+ * proposal.]`
+ */
+export const INVITE_RATE_LIMIT_PER_HOUR = 20;
+
+/**
+ * The single refusal for an invite whose address is already a user anywhere
+ * on the platform. Deliberately says nothing about where.
+ */
+export const INVITE_EMAIL_TAKEN =
+  'That email address is already registered. Use a different address.';
 
 /** Why a requested change did not take effect — `context.reason`. */
 type NotAppliedReason = 'audit_unavailable' | 'no_row_updated' | 'write_failed';
@@ -144,6 +173,9 @@ function normalisePractitionerCredential(input: {
   }
   return { number, type };
 }
+
+/** Stable code for "no invite link could be built" (see `inviteLink`). */
+export const INVITE_LINK_UNAVAILABLE = 'INVITE_LINK_UNAVAILABLE' as const;
 
 @Injectable()
 export class IamService {
@@ -265,8 +297,9 @@ export class IamService {
   private async auditedChange<T>(
     steps: AuditedStep[],
     change: () => Promise<T>,
+    /** Supplied when a later best-effort row (invite.delivery) must share it. */
+    changeId: string = crypto.randomUUID(),
   ): Promise<T> {
-    const changeId = crypto.randomUUID();
     const requested: AuditedStep[] = [];
     for (const step of steps) {
       try {
@@ -278,7 +311,7 @@ export class IamService {
             ...(step.base.context ?? {}),
             event: step.requested.event,
             changeId,
-            ...(step.target ? { requested: step.target } : {}),
+            ...requestedOf(step),
           },
         });
       } catch (err) {
@@ -292,10 +325,15 @@ export class IamService {
     try {
       result = await change();
     } catch (err) {
+      // ADR 0023 D15 item 1: NotFound and Conflict both mean the change
+      // matched nothing it could apply — a lost unique-index race on an
+      // invite is a Conflict — anything else is a failed write.
       await this.recordNotApplied(
         steps,
         changeId,
-        err instanceof NotFoundException ? 'no_row_updated' : 'write_failed',
+        err instanceof NotFoundException || err instanceof ConflictException
+          ? 'no_row_updated'
+          : 'write_failed',
       );
       throw err;
     }
@@ -310,7 +348,9 @@ export class IamService {
               beforeState: { [step.target.field]: step.target.from },
               afterState: { [step.target.field]: step.target.to },
             }
-          : {}),
+          : step.creates
+            ? { afterState: step.creates }
+            : {}),
         context: {
           ...(step.base.context ?? {}),
           event: step.applied.event,
@@ -342,7 +382,7 @@ export class IamService {
           event: step.notApplied.event,
           changeId,
           reason,
-          ...(step.target ? { requested: step.target } : {}),
+          ...requestedOf(step),
         },
       });
     }
@@ -613,8 +653,14 @@ export class IamService {
 
   // ─── MFA ──────────────────────────────────────────────────────────
 
-  async setupMfa(userId: string) {
-    const user = await this.userRepo.findOne({ where: { id: userId } });
+  /**
+   * Tenant scope (ADR 0023 D15 item 5): `{ id, tenantId }` in the lookup and
+   * in the write, on top of RLS — the caller's own `tenantId` from the token.
+   * No audit row: a pending secret changes no posture until `verifyMfaSetup`
+   * applies it.
+   */
+  async setupMfa(tenantId: string, userId: string) {
+    const user = await this.userRepo.findOne({ where: { id: userId, tenantId } });
     if (!user) throw new NotFoundException('User not found');
 
     if (user.mfaEnabled) {
@@ -622,8 +668,11 @@ export class IamService {
     }
 
     const secret = authenticator.generateSecret();
-    user.mfaSecret = secret;
-    await this.userRepo.save(user);
+    const res = await this.userRepo.update(
+      { id: user.id, tenantId },
+      { mfaSecret: secret },
+    );
+    if (res.affected !== 1) throw new NotFoundException('User not found');
 
     const otpauthUrl = authenticator.keyuri(
       user.email,
@@ -635,9 +684,11 @@ export class IamService {
     return { secret, qrCode, otpauthUrl };
   }
 
-  async verifyMfaSetup(userId: string, token: string) {
+  async verifyMfaSetup(tenantId: string, userId: string, token: string) {
+    // Tenant scope (ADR 0023 D15 item 5): `{ id, tenantId }`, the caller's
+    // own tenant from the token, on top of RLS.
     const user = await this.userRepo.findOne({
-      where: { id: userId },
+      where: { id: userId, tenantId },
       select: ['id', 'tenantId', 'email', 'mfaSecret', 'mfaEnabled'],
     });
 
@@ -655,9 +706,9 @@ export class IamService {
     const isValid = authenticator.check(token, user.mfaSecret);
     if (!isValid) throw new BadRequestException('Invalid verification code');
 
-    // Request row strictly before the save; outcome row after (auditedChange).
-    // Tenant scope of the audit rows: the user row's own `tenantId`, which RLS
-    // (TenantBindingInterceptor) already confined the lookup above to.
+    // Request row strictly before the update; outcome row after
+    // (auditedChange). Tenant scope of the audit rows: the user row's own
+    // `tenantId`, which the lookup above filtered on explicitly and RLS too.
     await this.auditedChange(
       [
         {
@@ -683,8 +734,14 @@ export class IamService {
         },
       ],
       async () => {
-        user.mfaEnabled = true;
-        await this.userRepo.save(user);
+        // Conditional on MFA still being off (D15 item 5): a double-submit,
+        // or a row changed underneath, matches nothing and is recorded as
+        // `no_row_updated` — never a second "enabled" fact.
+        const res = await this.userRepo.update(
+          { id: user.id, tenantId, mfaEnabled: false },
+          { mfaEnabled: true },
+        );
+        if (res.affected !== 1) throw new NotFoundException('User not found');
       },
     );
     return { success: true };
@@ -1129,7 +1186,13 @@ export class IamService {
       | undefined,
     actorRoles: string[],
   ): Promise<
-    DirectoryUser & { inviteSent: boolean; inviteUrl: string }
+    DirectoryUser & {
+      inviteSent: boolean;
+      /** Null when no link can be built; `inviteUrlErrorCode` says so. */
+      inviteUrl: string | null;
+      inviteUrlErrorCode?: typeof INVITE_LINK_UNAVAILABLE;
+      inviteUrlError?: string;
+    }
   > {
     const requestedRole = dto.role ?? PlatformRole.STAFF;
     // FR-1.2 — both halves or neither, refused here as a 400 rather than left
@@ -1144,17 +1207,22 @@ export class IamService {
       );
     }
 
+    // D14.C2: every check runs before the request row, so a 503 from the
+    // audit store reveals nothing a 409/403/429 would not.
+    await this.assertInviteRateLimit(tenantId, invitedBy?.id);
+
     const existing = await TenantContext.runAsSystem(
       'check global email uniqueness before invite',
       () => this.userRepo.findOne({ where: { email: dto.email } }),
     );
 
+    // One message whichever tenant holds the address (ADR 0028 C11, row 43;
+    // ADR 0023 D14.C3). Two messages let a firm_admin test, address by
+    // address, whether someone is a user of another firm on the platform.
+    // The 409 itself still says "registered somewhere" — unavoidable while
+    // `users.email` is globally unique.
     if (existing) {
-      throw new ConflictException(
-        existing.tenantId === tenantId
-          ? 'A user with that email already exists in this tenant'
-          : 'That email is already registered on the platform',
-      );
+      throw new ConflictException(INVITE_EMAIL_TAKEN);
     }
 
     // Unusable by construction: never returned, never sent anywhere. It exists
@@ -1164,7 +1232,13 @@ export class IamService {
       10,
     );
 
+    // The id is assigned here, not by the database, so the request row can
+    // name the user before it exists and the applied row names the same one.
+    // `insert()` persists an explicit uuid primary as given (TypeORM 0.3.31,
+    // read from the installed source per D14 item 3); `save()` would first
+    // look the row up and could turn into an update.
     const user = this.userRepo.create({
+      id: crypto.randomUUID(),
       email: dto.email,
       password: placeholderPassword,
       tenantId,
@@ -1178,16 +1252,72 @@ export class IamService {
       practitionerCredentialType: credential.type,
     });
 
-    await this.userRepo.save(user);
+    const grant = { email: user.email, role: requestedRole, status: user.status };
+    const changeId = crypto.randomUUID();
+    const base = {
+      tenantId,
+      userId: invitedBy?.id ?? user.id,
+      // `invitedBy.name` carries the caller's EMAIL, not a display name — see
+      // `UsersController.invite`'s call site (`{ id: req.user.id, name:
+      // req.user.email }`), kept because `MailService.sendInvite` wants an
+      // "inviterName" for the mail body and that is what the controller had.
+      userEmail: invitedBy?.name,
+      entityType: 'user',
+      entityId: user.id,
+      impersonatedBy: invitedBy?.impersonatedBy,
+    };
 
-    // Issue the acceptance link. Without this the invite is a dead end: the
-    // placeholder password above is unusable by construction and is never
-    // returned, so an invited user previously had no route in at all.
-    const { token, expiresAt } = await this.issueAuthToken(
-      user,
-      AuthTokenType.INVITE,
-      this.INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
-      invitedBy?.id,
+    // ADR 0023 D14: request row strictly before the insert; INVITE_ISSUED
+    // only after it commits; not_applied otherwise. The insert and the
+    // invite token are one transaction (D14.C1), so a failed token never
+    // leaves a user behind under a not_applied row. Tenant scope: the insert
+    // carries `tenantId` from the caller's JWT (or the operator route's
+    // target), and the transaction runs on the RLS-bound connection.
+    const { token, expiresAt } = await this.auditedChange(
+      [
+        {
+          base,
+          creates: grant,
+          requested: {
+            event: 'invite.issue.requested',
+            description: `Invite requested for ${user.email} as '${requestedRole}'`,
+          },
+          applied: {
+            event: 'invite.issued',
+            action: AuditAction.INVITE_ISSUED,
+            description: `Invited ${user.email} as '${requestedRole}'`,
+          },
+          notApplied: {
+            event: 'invite.issue.not_applied',
+            description: `Invite for ${user.email} did not take effect`,
+          },
+        },
+      ],
+      () =>
+        this.userRepo.manager.transaction(async (em) => {
+          try {
+            await em.getRepository(User).insert(user);
+          } catch (err) {
+            // A concurrent invite of the same address loses on the unique
+            // index: the same single message as the lookup above.
+            const code =
+              (err as { code?: string })?.code ??
+              (err as { driverError?: { code?: string } })?.driverError?.code;
+            if (code === '23505') throw new ConflictException(INVITE_EMAIL_TAKEN);
+            throw err;
+          }
+          // Issue the acceptance link. Without this the invite is a dead end:
+          // the placeholder password above is unusable by construction and is
+          // never returned, so an invited user previously had no route in.
+          return this.issueAuthToken(
+            user,
+            AuthTokenType.INVITE,
+            this.INVITE_TTL_DAYS * 24 * 60 * 60 * 1000,
+            invitedBy?.id,
+            em,
+          );
+        }),
+      changeId,
     );
 
     const tenant = await this.tenantRepo.findOne({ where: { id: tenantId } });
@@ -1212,23 +1342,14 @@ export class IamService {
       `Invited ${dto.email} to tenant ${tenantId} (email delivered: ${delivered})`,
     );
 
-    // Never the token: the token itself is stored SHA-256-only (see
-    // `issueAuthToken`) and must not exist anywhere else, logs included.
+    // D14 item 5: delivery is its own best-effort row. The grant is already
+    // on record; a mail stall must not delay or un-record it. Never the
+    // token: it is stored SHA-256-only and must not exist anywhere else.
     await this.audit({
-      tenantId,
-      userId: invitedBy?.id ?? user.id,
-      // `invitedBy.name` carries the caller's EMAIL, not a display name — see
-      // `UsersController.invite`'s call site (`{ id: req.user.id, name:
-      // req.user.email }`), kept because `MailService.sendInvite` wants an
-      // "inviterName" for the mail body and that is what the controller had.
-      userEmail: invitedBy?.name,
-      action: AuditAction.INVITE_ISSUED,
-      entityType: 'user',
-      entityId: user.id,
-      description: `Invited ${user.email} as '${requestedRole}'`,
-      afterState: { email: user.email, role: requestedRole, status: user.status },
-      context: { inviteSent: delivered },
-      impersonatedBy: invitedBy?.impersonatedBy,
+      ...base,
+      action: AuditAction.UPDATE,
+      description: `Invite email for ${user.email}: ${delivered ? 'sent' : 'not sent'}`,
+      context: { event: 'invite.delivery', inviteSent: delivered, changeId },
     });
 
     // `inviteUrl` travels with the result for the same reason `resendInvite`
@@ -1241,7 +1362,41 @@ export class IamService {
     return {
       ...this.toDirectoryUser(user),
       inviteSent: delivered,
-      inviteUrl: inviteUrlFor(this.mailService.appUrl, token),
+      ...this.inviteLink(
+        token,
+        actorRoles.includes(PlatformRole.PLATFORM_ADMIN),
+      ),
+    };
+  }
+
+  /**
+   * The link for an invite token, from the one builder the email uses. When
+   * `APP_URL` is not configured there is NO link — never a default host,
+   * which on dev pointed at production (2026-12-17) — and a reason travels
+   * beside it with a stable code.
+   *
+   * Who gets which reason (Owen, 2026-12-17): the configuration detail names
+   * a server variable and how to set it, which is the operator's business
+   * only. A tenant user (a firm_admin inviting staff) gets a generic sentence;
+   * `operatorDetail` is true only for platform_admin callers.
+   */
+  private inviteLink(
+    token: string,
+    operatorDetail: boolean,
+  ): {
+    inviteUrl: string | null;
+    inviteUrlErrorCode?: typeof INVITE_LINK_UNAVAILABLE;
+    inviteUrlError?: string;
+  } {
+    const inviteUrl = inviteUrlFor(this.mailService.appUrl, token);
+    if (inviteUrl) return { inviteUrl };
+    return {
+      inviteUrl: null,
+      inviteUrlErrorCode: INVITE_LINK_UNAVAILABLE,
+      inviteUrlError: operatorDetail
+        ? (this.mailService.linkConfigError?.() ??
+          'APP_URL is not configured on this API; no link can be built.')
+        : 'The invite link could not be created. Contact support.',
     };
   }
 
@@ -1295,11 +1450,21 @@ export class IamService {
       auditEmail?: string;
       impersonatedBy?: ImpersonatedBy;
     },
+    /**
+     * `operatorDetail`: return the configuration detail when no link can be
+     * built. Set only by the platform_admin route
+     * (`POST /tenants/:tenantId/admin-invite/resend`); the tenant route gets
+     * the generic reason.
+     */
+    options?: { operatorDetail?: boolean },
   ): Promise<{
     email: string;
     inviteSent: boolean;
     expiresAt: Date;
-    inviteUrl: string;
+    /** Null when no link can be built; `inviteUrlErrorCode` says so. */
+    inviteUrl: string | null;
+    inviteUrlErrorCode?: typeof INVITE_LINK_UNAVAILABLE;
+    inviteUrlError?: string;
   }> {
     const user = await this.userRepo.findOne({
       where: { id: userId, tenantId },
@@ -1313,6 +1478,10 @@ export class IamService {
         'That user has already accepted their invitation. Use password reset instead.',
       );
     }
+
+    // ADR 0023 D14.C3 — the same per-actor limit as inviteUser: a resend
+    // mints a fresh bearer credential just as an invite does.
+    await this.assertInviteRateLimit(tenantId, invitedBy?.id);
 
     const { token, expiresAt } = await this.issueAuthToken(
       user,
@@ -1336,7 +1505,7 @@ export class IamService {
       expiresAt,
     });
 
-    this.logger.log(`Re-invited ${user.email} (email delivered: ${delivered})`);
+    this.logger.log(`Re-invited ${maskEmail(user.email)} (email delivered: ${delivered})`);
 
     // Issuing a fresh token also revokes the previous one (see this method's
     // own doc comment) — worth a row in its own right if a resend is ever
@@ -1361,7 +1530,7 @@ export class IamService {
       email: user.email,
       inviteSent: delivered,
       expiresAt,
-      inviteUrl: inviteUrlFor(this.mailService.appUrl, token),
+      ...this.inviteLink(token, options?.operatorDetail === true),
     };
   }
 
@@ -1664,6 +1833,59 @@ export class IamService {
   }
 
   /**
+   * ADR 0023 D14.C3 — at most {@link INVITE_RATE_LIMIT_PER_HOUR} invites and
+   * resends per actor per rolling hour, in this tenant. Counted from the
+   * invite tokens the actor issued (`auth_tokens.issuedBy`), which every
+   * invite and every resend writes, so the count survives restarts and is
+   * the same on every instance. 429 `MER-RATE-0001` past it; 503 if the
+   * count cannot be read (a privilege grant fails closed).
+   *
+   * Bounds the residual probe D14.C3 accepts (a 409 still says an address is
+   * registered somewhere). An actor-less call (none today) is not limited.
+   *
+   * Tenant scope: `tenantId` in the WHERE clause, plus RLS. An operator
+   * inviting into several firms (D8.2) is therefore counted per firm.
+   * `createdAt` is stamped by the database; the window edge is Node's clock,
+   * so skew between the two moves the edge by that much.
+   */
+  private async assertInviteRateLimit(
+    tenantId: string,
+    actorId: string | undefined,
+  ): Promise<void> {
+    if (!actorId) return;
+    let issued: number;
+    try {
+      issued = await this.authTokenRepo.count({
+        where: {
+          tenantId,
+          issuedBy: actorId,
+          type: AuthTokenType.INVITE,
+          createdAt: MoreThan(new Date(Date.now() - 60 * 60 * 1000)),
+        },
+      });
+    } catch (err) {
+      this.logger.error(
+        `Invite rate limit could not be read (tenant ${tenantId}, actor ${actorId}): ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      throw new ServiceUnavailableException(
+        'Invitations are temporarily unavailable. Try again shortly.',
+      );
+    }
+    if (issued >= INVITE_RATE_LIMIT_PER_HOUR) {
+      throw new HttpException(
+        {
+          code: MeruErrorCode.RATE_LIMIT_EXCEEDED,
+          message:
+            `Too many invitations sent in the last hour (limit ` +
+            `${INVITE_RATE_LIMIT_PER_HOUR}). Try again later.`,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  /**
    * Mint a credential token and persist only its digest.
    *
    * Any unused token of the same type for that user is burned first, so a
@@ -1675,17 +1897,20 @@ export class IamService {
     type: AuthTokenType,
     ttlMs: number,
     issuedBy?: string,
+    /** Set when the token must commit or roll back with the caller's write. */
+    em?: EntityManager,
   ): Promise<{ token: string; expiresAt: Date }> {
     const token = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + ttlMs);
+    const tokens = em ? em.getRepository(AuthToken) : this.authTokenRepo;
 
-    await this.authTokenRepo.update(
+    await tokens.update(
       { userId: user.id, type, usedAt: IsNull() },
       { usedAt: new Date() },
     );
 
-    await this.authTokenRepo.save(
-      this.authTokenRepo.create({
+    await tokens.save(
+      tokens.create({
         tenantId: user.tenantId,
         userId: user.id,
         type,
@@ -1735,7 +1960,7 @@ export class IamService {
     );
 
     if (!user) {
-      this.logger.log(`Password reset requested for unknown address ${email}`);
+      this.logger.log(`Password reset requested for unknown address ${maskEmail(email)}`);
       return { ok: true };
     }
 
@@ -1743,7 +1968,7 @@ export class IamService {
       // A locked account must not be recoverable by self-service; that is the
       // point of locking it. Audited at WARNING — an attempt against a locked
       // account is exactly the kind of event a security review wants to find.
-      this.logger.warn(`Password reset refused for locked account ${email}`);
+      this.logger.warn(`Password reset refused for locked account ${maskEmail(email)}`);
       await TenantContext.runAsSystem(
         'audit refused password-reset request on locked account',
         () =>
@@ -1871,7 +2096,7 @@ export class IamService {
         { revokedAt: new Date() },
       );
 
-      this.logger.log(`Password set for ${user.email} via ${record.type}`);
+      this.logger.log(`Password set for ${maskEmail(user.email)} via ${record.type}`);
 
       // When the new credential took effect, on the DATABASE clock — the one
       // that stamps auth_attempts."createdAt" — so the MFA hard cap resets

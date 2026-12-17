@@ -204,12 +204,16 @@ describe('IamService.auditedChange — request and not_applied rows state no cha
 
     it('an MFA change (no field target) writes no context.requested', async () => {
       const { service, stored, userRepo } = build();
-      userRepo.save.mockRejectedValueOnce(new Error('write failed'));
+      // ADR 0023 D15 item 5: verifyMfaSetup switches on with a conditional
+      // update, not save().
+      (userRepo as any).update = jest.fn(async () => {
+        throw new Error('write failed');
+      });
       jest
         .spyOn(require('otplib').authenticator, 'check')
         .mockReturnValueOnce(true);
 
-      await expect(service.verifyMfaSetup('u1', '123456')).rejects.toThrow('write failed');
+      await expect(service.verifyMfaSetup(T, 'u1', '123456')).rejects.toThrow('write failed');
 
       for (const row of stored) {
         expect(row.context).not.toHaveProperty('requested');

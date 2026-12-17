@@ -182,10 +182,11 @@ describe('IamService — MFA changes record intent first, then the outcome', () 
   describe('verifyMfaSetup', () => {
     it('records the request, then the change, then the completed fact', async () => {
       const { service, calls } = build({ user: pending() });
-      await service.verifyMfaSetup('u1', code());
+      await service.verifyMfaSetup(T, 'u1', code());
+      // ADR 0023 D15 item 5: a conditional update, not save().
       expect(calls).toEqual([
         'audit:mfa.enable.requested',
-        'save',
+        'update',
         'audit:mfa.enabled',
       ]);
     });
@@ -196,19 +197,19 @@ describe('IamService — MFA changes record intent first, then the outcome', () 
         auditFailsOn: 'mfa.enable.requested',
       });
       const err = await service
-        .verifyMfaSetup('u1', code())
+        .verifyMfaSetup(T, 'u1', code())
         .catch((e) => e);
       expect(err).toBeInstanceOf(ServiceUnavailableException);
-      expect(userRepo.save).not.toHaveBeenCalled();
+      expect(userRepo.update).not.toHaveBeenCalled();
     });
 
-    it('if the save THROWS, records not_applied and rethrows the original error', async () => {
+    it('if the update THROWS, records not_applied and rethrows the original error', async () => {
       const timeout = new Error('Query read timeout');
       const { service, auditEvents } = build({
         user: pending(),
-        saveRejects: timeout,
+        updateRejects: timeout,
       });
-      await expect(service.verifyMfaSetup('u1', code())).rejects.toBe(timeout);
+      await expect(service.verifyMfaSetup(T, 'u1', code())).rejects.toBe(timeout);
       expect(auditEvents.map((e) => e.context?.event)).toEqual([
         'mfa.enable.requested',
         'mfa.enable.not_applied',

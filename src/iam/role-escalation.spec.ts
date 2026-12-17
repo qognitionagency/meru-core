@@ -64,6 +64,16 @@ describe('IamService — role-escalation guard', () => {
       sendInvite: jest.fn(async () => ({ delivered: true })),
     };
 
+    // ADR 0023 D14: inviteUser inserts inside a transaction and counts
+    // the actor's recent invite tokens for its rate limit.
+    Object.assign(userRepo, {
+      insert: jest.fn(async (row: any) => userRepo.save(row)),
+      manager: {
+        transaction: async (cb: any) =>
+          cb({ getRepository: (e: any) => (e.name === 'User' ? userRepo : authTokenRepo) }),
+      },
+    });
+    Object.assign(authTokenRepo, { count: jest.fn(async () => 0) });
     const service = new IamService(
       userRepo as any,
       tenantRepo as any,

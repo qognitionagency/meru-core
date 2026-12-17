@@ -89,6 +89,11 @@ export const APPLIED_EVENT_BY_FAMILY: Readonly<Record<string, string>> = {
   'mfa.disable': 'mfa.disabled',
   'role.change': 'role.changed',
   'status.change': 'status.changed',
+  // ADR 0023 D14. Token-issuing, so the reconciler can never read its outcome
+  // back (D15 item 2: always `indeterminate`); listed so a call answered by
+  // `invite.issued` is not walked at all. `invite.delivery` shares the
+  // changeId and is written only after the insert committed.
+  'invite.issue': 'invite.issued',
 };
 
 /** ADR 0023 D15 proposes 15. `[UNVERIFIED: N — Anton to set.]` */

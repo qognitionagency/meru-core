@@ -115,6 +115,16 @@ describe('IamService — IAM audit coverage', () => {
       }),
     };
 
+    // ADR 0023 D14: inviteUser inserts inside a transaction and counts
+    // the actor's recent invite tokens for its rate limit.
+    Object.assign(userRepo, {
+      insert: jest.fn(async (row: any) => userRepo.save(row)),
+      manager: {
+        transaction: async (cb: any) =>
+          cb({ getRepository: (e: any) => (e.name === 'User' ? userRepo : authTokenRepo) }),
+      },
+    });
+    Object.assign(authTokenRepo, { count: jest.fn(async () => 0) });
     const service = new IamService(
       userRepo as any,
       tenantRepo as any,
@@ -161,8 +171,13 @@ describe('IamService — IAM audit coverage', () => {
       ADMIN.roles,
     );
 
-    expect(auditEvents).toHaveLength(1);
-    expect(auditEvents[0]).toMatchObject({
+    // ADR 0023 D14: a strict request row, then the fact, then delivery.
+    expect(auditEvents.map((e) => e.context?.event)).toEqual([
+      'invite.issue.requested',
+      'invite.issued',
+      'invite.delivery',
+    ]);
+    expect(auditEvents[1]).toMatchObject({
       tenantId: T,
       action: AuditAction.INVITE_ISSUED,
       entityType: 'user',
@@ -689,11 +704,30 @@ describe('IamService — IAM audit coverage', () => {
     });
   });
 
-  it('an audit-write failure never fails the primary action — best-effort, not blocking', async () => {
+  // ADR 0023 D14 reversed this for invites: an invite is a privilege grant,
+  // so its REQUEST row is strict — unwritable means nobody is invited (503).
+  // Only the rows after the grant (the outcome, delivery) stay best-effort.
+  it('an invite whose request row cannot be written invites nobody (503)', async () => {
     const { service, users, auditService } = build();
     auditService.logEvent.mockRejectedValueOnce(new Error('audit table unavailable'));
 
-    // inviteUser must still succeed even though its audit write throws.
+    await expect(
+      service.inviteUser(
+        T,
+        { email: 'resilient@acme.test' },
+        { id: ADMIN.id, name: ADMIN.email },
+        ADMIN.roles,
+      ),
+    ).rejects.toThrow('Audit log unavailable');
+    expect(users.some((u) => u.email === 'resilient@acme.test')).toBe(false);
+  });
+
+  it('an outcome-row failure after the grant does not fail the invite — best-effort', async () => {
+    const { service, users, auditService } = build();
+    auditService.logEvent
+      .mockImplementationOnce(async () => ({ id: 'req' }))
+      .mockRejectedValueOnce(new Error('audit table unavailable'));
+
     const result = await service.inviteUser(
       T,
       { email: 'resilient@acme.test' },

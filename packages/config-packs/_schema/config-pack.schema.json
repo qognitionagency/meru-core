@@ -243,6 +243,12 @@
               "type": "string"
             }
           },
+          "requiresTrue": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "blocks": {
             "type": "array",
             "items": {
@@ -340,6 +346,36 @@
           "label",
           "blocks"
         ]
+      }
+    },
+    "firmSetup": {
+      "type": "object",
+      "properties": {
+        "registrationSchemes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scheme": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "required": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "scheme",
+              "label"
+            ]
+          }
+        }
       }
     },
     "workflows": {

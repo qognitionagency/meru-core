@@ -317,7 +317,39 @@ const DocumentTemplateSchema = z.object({
    * than emitting a document with a blank where the number goes.
    */
   requires: z.array(z.string()).optional(),
+  /**
+   * ADR 0035 D4 (A1): context paths that must be exactly `true` before
+   * rendering. `requires` accepts any present value, and `false` is present;
+   * a document whose title states a status (a tax invoice: the firm is
+   * registered for the tax) must refuse when the firm said no or has not said.
+   * Generation names every path that is not `true`, like `requires`.
+   */
+  requiresTrue: z.array(z.string()).optional(),
   blocks: z.array(DocumentBlockSchema),
+});
+
+// ── Firm setup (ADR 0035 D14) ──────────────────────────────────────────────
+
+/**
+ * One business registration a firm is asked for in setup step 1. `scheme` is
+ * a format code core knows (`src/tenant/services/registration-formats.ts`);
+ * the loader refuses a pack naming one it does not. The label is the pack's:
+ * core never shows the scheme's local name.
+ */
+const RegistrationSchemeSchema = z.object({
+  scheme: z.string().min(1).max(32),
+  label: z.string().min(1),
+  required: z.boolean().default(false),
+});
+
+/**
+ * What the firm setup wizard asks that differs by country or vertical. Only
+ * `registrationSchemes` exists so far; bank schemes, account purposes,
+ * credential types and step copy arrive with the steps that read them, each
+ * as its own three-part schema change.
+ */
+const FirmSetupSchema = z.object({
+  registrationSchemes: z.array(RegistrationSchemeSchema).optional(),
 });
 
 // ── Screening configuration ────────────────────────────────────────────────
@@ -864,6 +896,8 @@ export const ConfigPackSchema = z.object({
    * collects. Read by `DocumentGenerationService` — see DocumentTemplateSchema.
    */
   documentTemplates: z.array(DocumentTemplateSchema).optional(),
+  /** ADR 0035 D14: firm setup wizard configuration. Read by `TenantProfileService`. */
+  firmSetup: FirmSetupSchema.optional(),
   workflows: z.array(z.object({
     id: z.string(),
     name: z.string(),

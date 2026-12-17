@@ -11,6 +11,14 @@ import { ConfigPack } from '../entities/config-pack.entity';
 import { forgetVerticalPackSummaries } from './country-pack';
 import { compileCondition } from '../../workflow/services/pack-condition';
 import { TenantContext } from '../../core/tenancy/tenant-context';
+import { isKnownRegistrationScheme } from './registration-formats';
+
+/**
+ * ADR 0035 D14: the pack section the firm setup wizard reads. Persisted by
+ * `upsertPack` below and read through `VerticalPackService.section` by
+ * `TenantProfileService` and the profile step reader, under this one name.
+ */
+export const FIRM_SETUP_SECTION = 'firmSetup';
 
 /** What one load pass did, per pack and in aggregate. */
 export interface ConfigPackLoadReport {
@@ -473,6 +481,30 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
   }
 
   /**
+   * ADR 0035 D4/D14: every `firmSetup.registrationSchemes[].scheme` must name
+   * a format core holds, once. A scheme with no format would let a firm save
+   * any string as its business number and print it on an invoice.
+   */
+  static unknownRegistrationSchemes(pack: ConfigPackDefinition): string[] {
+    const schemes = pack.firmSetup?.registrationSchemes ?? [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of schemes) {
+      if (!isKnownRegistrationScheme(s.scheme)) {
+        out.push(
+          `firmSetup.registrationSchemes: '${s.scheme}' has no format in core ` +
+            '(src/tenant/services/registration-formats.ts)',
+        );
+      }
+      if (seen.has(s.scheme)) {
+        out.push(`firmSetup.registrationSchemes: '${s.scheme}' is declared twice`);
+      }
+      seen.add(s.scheme);
+    }
+    return out;
+  }
+
+  /**
    * Every `importMappings[]` entry whose `targetEntityType` is a subject type
    * (`person`, `organization`) or `lead`, but whose `fields[]` map nothing to
    * `firstName`, `lastName` or `email`. ADR 0011 §2.3.
@@ -706,6 +738,16 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
           continue;
         }
 
+        // ADR 0035 D4: a registration scheme core has no format for cannot
+        // be checked, so a firm could save anything under it. Refused.
+        const unknownSchemes = ConfigPackLoaderService.unknownRegistrationSchemes(
+          result.data,
+        );
+        if (unknownSchemes.length) {
+          report.errors.push(`${file}: ${unknownSchemes.join('; ')}`);
+          continue;
+        }
+
         // Reported, not refused: see `undeclaredConditionVariables`.
         const undeclared = ConfigPackLoaderService.undeclaredConditionVariables(
           result.data,
@@ -886,6 +928,9 @@ export class ConfigPackLoaderService implements OnApplicationBootstrap {
         importMappings: def.importMappings ?? [],
         // Documents the platform generates, read by DocumentGenerationService.
         documentTemplates: def.documentTemplates ?? [],
+        // ADR 0035 D14: the firm setup wizard's per-pack configuration, read
+        // by TenantProfileService and the profile step reader.
+        firmSetup: def.firmSetup ?? null,
         country: def.country,
         locales: def.locales,
         metadata: def.metadata ?? {},
